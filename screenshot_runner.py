@@ -1374,27 +1374,33 @@ async def _load_clearing_block(page, url):
     return body_text
 
 
-DIAGNOSTIC_CHARS = 150
+# Words whose presence hints at why a page is not a ranked list. Only which
+# hints matched is logged, never page text: the log is public and page text
+# can name a client's book or author (e.g. after a redirect).
+DIAGNOSTIC_HINTS = (
+    "captcha", "robot", "cookie", "sorry", "entschuldigung", "404", "not found",
+    "sign in", "anmelden", "continue shopping", "weiter shoppen", "best sellers",
+    "bestseller", "currently unavailable", "no results",
+)
 
 
 async def _print_page_diagnostic(page, keyword, body_text):
-    """Log the page title and the start of its text, so the cause of an
-    unexpected page shows in the run log. The log is public: the keyword
-    (book title) is cut out and the rest goes through public_text. Never
-    raises."""
+    """Log non-identifying facts about an unexpected page (store host, first
+    path part, text length, rank-badge count, matched hint words) so its cause
+    shows in the public run log. No page text, title or IDs. Never raises."""
     try:
         try:
-            title = await asyncio.wait_for(page.evaluate("() => document.title"), EVAL_TIMEOUT_S)
+            url = await asyncio.wait_for(page.evaluate("() => location.href"), EVAL_TIMEOUT_S)
         except Exception:
-            title = ""
-        pattern = keyword_pattern(keyword)
-
-        def clean(text, limit):
-            text = re.sub(r"\s+", " ", str(text or "")[:5000]).strip()
-            return public_text(pattern.sub("<keyword>", text), limit)
-
-        print(f"  diagnostic: title={clean(title, 100)!r} text={clean(body_text, DIAGNOSTIC_CHARS)!r}",
-              flush=True)
+            url = ""
+        m = re.match(r"^https?://([^/?#]+)(/[^/?#]*)?", str(url or ""))
+        where = (m.group(1) + (m.group(2) or "/")) if m else "unknown"
+        where = re.sub(r"[^A-Za-z0-9./_-]", "", where)[:60]
+        text = normalize_text(body_text or "")
+        hints = [h for h in DIAGNOSTIC_HINTS if h in text]
+        badges = len(re.findall(r"#\s?\d{1,3}\b", body_text or ""))
+        print(f"  diagnostic: at={where} chars={len(body_text or '')} rank_badges={badges} "
+              f"hints={','.join(hints) or 'none'}", flush=True)
     except Exception:
         pass
 

@@ -47,34 +47,34 @@ def test_keyword_in_text_collapses_any_whitespace_run():
 
 # ---------- 2. diagnostic for "does not look like a bestseller list" ----------
 
-class _TitledPage(FakePage):
-    def __init__(self, texts, title):
+class _UrlPage(FakePage):
+    def __init__(self, texts, href):
         super().__init__(texts)
-        self._title = title
+        self._href = href
 
     async def evaluate(self, js, *args):
-        if "document.title" in js:
-            return self._title
+        if "location.href" in js:
+            return self._href
         return await super().evaluate(js, *args)
 
 
-def test_not_a_list_prints_a_sanitized_diagnostic(capsys):
-    body = "Sorry  page\nnot found 404. Visit https://www.example.com/Secret-Title/dp/1 Extraordinarily " + "x" * 300
-    page = _TitledPage([body], "Some Book: Author: Store")
+def test_not_a_list_diagnostic_logs_no_page_text(capsys):
+    body = "Sorry page not found 404. Secret Author wrote Secret Title. Accept cookies " + "x" * 300
+    page = _UrlPage([body], "https://www.amazon.de/dp/B0SECRET12?ref=x")
     with pytest.raises(sr.RowError, match="does not look like a bestseller list"):
         asyncio.run(sr.process_row(page, ROW, FakeDrive(), "main", "", "L"))
     out = capsys.readouterr().out
     line = next(l for l in out.splitlines() if "diagnostic" in l)
-    assert "404" in line and "Extraordinarily" in line and "Sorry page not found" in line
-    assert "Some Book" not in line and "Secret-Title" not in line
-    assert "Store" in line
-    assert len(line) < 400
+    assert "at=www.amazon.de/dp" in line and "B0SECRET12" not in line
+    assert "Secret" not in line and "ref=" not in line
+    assert "hints=" in line and "sorry" in line and "404" in line and "cookie" in line
+    assert "rank_badges=0" in line
 
 
 def test_not_a_list_diagnostic_never_raises(capsys):
     class Broken(FakePage):
         async def evaluate(self, js, *args):
-            if "document.title" in js:
+            if "location.href" in js:
                 raise RuntimeError("page crashed")
             return await super().evaluate(js, *args)
 
