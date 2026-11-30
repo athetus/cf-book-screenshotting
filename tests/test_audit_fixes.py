@@ -40,7 +40,7 @@ def _rows(*urls):
 def test_keyword_in_text_collapses_any_whitespace_run():
     assert sr.keyword_in_text("Some Book", "#1 Some Book by Jane")
     assert sr.keyword_in_text("Some  Book ", "#1 Some Book by Jane")
-    assert sr.keyword_in_text("Some Book", "#1 Some\nBook by Jane")
+    assert not sr.keyword_in_text("Some Book", "#1 Some\nBook by Jane")  # a line break is a boundary
     assert sr.keyword_in_text("Some Book", "#1 Some   Book")
     assert not sr.keyword_in_text("Some Book", "#1 SomeBook")
 
@@ -126,9 +126,10 @@ def test_streak_alert_not_repeated_while_result_writes_fail(monkeypatch, sent, a
     drive, entry, _ = _setup_run(monkeypatch, _rows("https://a/1"), {"https://a/1": "RAISE"})
     asyncio.run(sr.cmd_run(entry))  # result written
     _fail_result_writes(monkeypatch)
-    for _ in range(4):  # 2nd..5th error, none of their results written
+    for _ in range(4):  # 2nd..5th error, none of their results written (each run red)
         at[0] += 3600
-        asyncio.run(sr.cmd_run(entry))
+        with pytest.raises(RuntimeError, match="result file"):
+            asyncio.run(sr.cmd_run(entry))
     assert len(sent) == 1
 
 
@@ -301,3 +302,74 @@ def test_legacy_marker_counts_for_windows_before_the_cutoff_only(sent):
         if f["name"].startswith("result_"):
             f["createdTime"] = later_now - timedelta(hours=1)
     assert check(drive, sheets, [make_job(start=_start_ago(50, later_now))], now=later_now) == 1
+
+
+# ---------- 8. second review (30 Nov 2026) ----------
+
+def _diag_line(href, capsys):
+    page = _UrlPage(["nothing here"], href)
+    with pytest.raises(sr.RowError, match="does not look like a bestseller list"):
+        asyncio.run(sr.process_row(page, ROW, FakeDrive(), "main", "", "L"))
+    return next(l for l in capsys.readouterr().out.splitlines() if "diagnostic" in l)
+
+
+def test_diagnostic_hides_product_slug_and_userinfo(capsys):
+    line = _diag_line("https://www.amazon.com/The-Quiet-Mind-Jane-Author-ebook/dp/B0X?ref=y", capsys)
+    assert "at=www.amazon.com/other " in line
+    assert "Quiet" not in line and "Jane" not in line and "ebook" not in line
+    line = _diag_line("https://user:pw@www.amazon.com/gp/bestsellers/digital-text", capsys)
+    assert "at=www.amazon.com/gp " in line
+    assert "user" not in line and "pw" not in line and "bestsellers" not in line
+
+
+def test_diagnostic_keeps_allow_listed_path_parts(capsys):
+    for part in ("gp", "zgbs", "dp", "s", "errors", "ap"):
+        assert f"at=www.amazon.de/{part} " in _diag_line(f"https://www.amazon.de/{part}/x/y", capsys)
+    assert "at=www.amazon.de/ " in _diag_line("https://www.amazon.de/", capsys)
+    assert "at=unknown " in _diag_line("about:blank", capsys)
+
+
+def test_keyword_does_not_match_across_a_line_break():
+    assert not sr.keyword_in_text("Quiet Mind", "#1\nThe Quiet\nMind Over Matter")
+    assert sr.keyword_in_text("Quiet Mind", "#1\nThe Quiet   Mind\nby Jane")
+    assert sr.keyword_in_text("Quiet\nMind", "#1 The Quiet Mind")  # newline in the keyword is a space
+    assert sr.keyword_in_text("Quiet Mind", "#1 The Quiet Mind \nby Jane")
+    # a text match still implies the locator pattern matches
+    assert sr.keyword_pattern("Quiet\nMind").search("the quiet mind")
+
+
+def test_row_errors_with_a_failed_result_write_make_the_run_red(monkeypatch, sent, at, capsys):
+    _drive, entry, _ = _setup_run(monkeypatch, _rows("https://a/1"), {"https://a/1": "RAISE"})
+    _fail_result_writes(monkeypatch)
+    monkeypatch.setattr(sr.sys, "argv", ["screenshot_runner.py", "run", "--job", entry])
+    with pytest.raises(SystemExit) as e:
+        sr.main()
+    assert e.value.code == 1
+    out = capsys.readouterr().out
+    assert "::error::" in out and "result file" in out and "Book" not in out
+
+
+def test_clean_run_with_a_failed_result_write_stays_green(monkeypatch, sent, at):
+    _drive, entry, _ = _setup_run(monkeypatch, _rows("https://a/1"), {"https://a/1": "#1 Some Book"})
+    _fail_result_writes(monkeypatch)
+    asyncio.run(sr.cmd_run(entry))  # no raise
+    assert sent == []
+
+
+def test_results_are_stamped_with_the_run_start(monkeypatch, sent, at):
+    _drive, entry, _ = _setup_run(monkeypatch, _rows("https://a/1"), {"https://a/1": "RAISE"})
+    real = sr.read_history
+    calls = []
+
+    def slow(*a, **k):
+        if not calls:
+            at[0] += 9 * 60  # the first run takes 9 minutes
+        calls.append(1)
+        return real(*a, **k)
+
+    monkeypatch.setattr(sr, "read_history", slow)
+    base = at[0]
+    asyncio.run(sr.cmd_run(entry))   # starts at 0, error, finishes at minute 9
+    at[0] = base + 15 * 60
+    asyncio.run(sr.cmd_run(entry))   # starts 15 minutes after the first: a separate run
+    assert len(sent) == 1

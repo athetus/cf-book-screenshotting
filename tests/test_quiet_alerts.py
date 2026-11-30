@@ -254,7 +254,8 @@ def test_alert_still_sent_when_result_write_fails(monkeypatch, sent, clock):
         return real(d, markers_id, name, text, description)
 
     monkeypatch.setattr(sr, "write_marker", flaky)
-    asyncio.run(sr.cmd_run(entry))
+    with pytest.raises(RuntimeError, match="result file"):  # red, but only after the alert
+        asyncio.run(sr.cmd_run(entry))
     assert len(sent) == 1
 
 

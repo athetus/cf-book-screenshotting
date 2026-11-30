@@ -1339,12 +1339,13 @@ def test_result_write_failure_only_warns_and_changes_nothing(monkeypatch, capsys
     assert sr.chunk_done(drive, "mk", "S", hkey, 0, 1)  # done-marker logic untouched
 
 
-def test_result_write_failure_with_row_errors_still_exits_cleanly(monkeypatch, capsys):
+def test_result_write_failure_with_row_errors_makes_the_run_red(monkeypatch, capsys):
     monkeypatch.setattr(sr, "notify_slack", lambda t: None)
     drive, entry, _ = _setup_run(monkeypatch, [["Fiction", "https://a/1", "US", "Some Book"]],
                                  {"https://a/1": "RAISE"})
     monkeypatch.setattr(sr, "write_marker", lambda *a, **k: (_ for _ in ()).throw(RuntimeError("x")))
-    asyncio.run(sr.cmd_run(entry))  # no SystemExit, no other error
+    with pytest.raises(RuntimeError, match="result file could not be written"):
+        asyncio.run(sr.cmd_run(entry))
     assert "::warning::could not write result file" in capsys.readouterr().out
 
 

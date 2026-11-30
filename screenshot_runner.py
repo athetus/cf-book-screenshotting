@@ -668,19 +668,24 @@ def result_name(sheet_id, hour_key_, start, end, unix_time):
 RESULT_MAX_CHARS = 8000
 
 
-def write_result(drive_service, markers_id, sheet_id, hour_key_, start, end, outcomes, url_keys=None):
+def write_result(drive_service, markers_id, sheet_id, hour_key_, start, end, outcomes, url_keys=None,
+                 unix_time=None):
     """Record which rows of this chunk were found, not in the list, blocked,
     errored or skipped (row numbers only, compact JSON in the file's
     description) so the daily digest can report per row. url_keys
     ({"error": [...], "ok": [...]}, url_key hashes of the rows that errored or
     were blocked, and of the other rows with a result) lets later runs follow
-    one URL's error streak; it is dropped if the text would get too long."""
+    one URL's error streak; it is dropped if the text would get too long.
+    unix_time stamps the name: the run's start time, so the gap between two
+    runs does not depend on how long each took (default: now)."""
     data = {k: sorted(outcomes.get(k, [])) for k in RESULT_KEYS}
     if url_keys is not None:
         data["url_keys"] = {k: sorted(set(url_keys.get(k, []))) for k in ("error", "ok")}
         if len(json.dumps(data, separators=(",", ":"))) > RESULT_MAX_CHARS:
             del data["url_keys"]
-    write_marker(drive_service, markers_id, result_name(sheet_id, hour_key_, start, end, int(time.time())),
+    if unix_time is None:
+        unix_time = int(time.time())
+    write_marker(drive_service, markers_id, result_name(sheet_id, hour_key_, start, end, int(unix_time)),
                  "row outcomes are in this file's description",
                  json.dumps(data, separators=(",", ":")))
 
@@ -1253,13 +1258,28 @@ def normalize_for_matching(text):
     return re.sub(r"\s+", " ", normalize_text(text)).strip()
 
 
+def _normalize_lines(text):
+    """normalize_text plus any run of whitespace other than a line break
+    (nbsp, narrow space, tab, double space) as one space. Line breaks stay,
+    without spaces around them, so a match cannot span two lines (the end of
+    one title and the start of the next line)."""
+    text = re.sub(r"[^\S\n]+", " ", normalize_text(text))
+    return re.sub(r" ?\n ?", "\n", text)
+
+
 def keyword_in_text(keyword, body_text):
-    return normalize_for_matching(keyword) in normalize_for_matching(body_text)
+    """True when the keyword is on one line of the page text. Any whitespace
+    run in the keyword (a line break too) counts as one space. Whenever this
+    is True, keyword_pattern also matches, so the locator finds the text."""
+    kw = normalize_for_matching(keyword)
+    return kw in _normalize_lines(body_text)
 
 
 def keyword_pattern(keyword):
     """Regex for Playwright's get_by_text that treats curly and straight
-    quotes as the same character."""
+    quotes as the same character. Whitespace is any run (it is looser than
+    keyword_in_text, which keeps line breaks as boundaries, so a text match
+    always has a locator match)."""
     out = []
     for ch in normalize_text(keyword):
         if ch == "'":
@@ -1384,18 +1404,39 @@ DIAGNOSTIC_HINTS = (
 )
 
 
+# First URL path parts the diagnostic may print. Anything else (a product
+# page's title/author slug, for one) prints as "other".
+DIAGNOSTIC_PATH_PARTS = frozenset({"gp", "zgbs", "dp", "s", "errors", "ap"})
+
+
+def _diagnostic_where(url):
+    """'host/first-path-part' for the public log: the host only (no
+    userinfo or port), and the path part only from DIAGNOSTIC_PATH_PARTS."""
+    try:
+        parts = urlsplit(str(url or ""))
+        host = parts.hostname or ""
+    except ValueError:
+        return "unknown"
+    if parts.scheme not in ("http", "https") or not host:
+        return "unknown"
+    host = re.sub(r"[^a-z0-9.-]", "", host)[:60]
+    first = parts.path.lstrip("/").split("/", 1)[0]
+    if not first:
+        return host + "/"
+    return host + "/" + (first if first in DIAGNOSTIC_PATH_PARTS else "other")
+
+
 async def _print_page_diagnostic(page, keyword, body_text):
     """Log non-identifying facts about an unexpected page (store host, first
-    path part, text length, rank-badge count, matched hint words) so its cause
-    shows in the public run log. No page text, title or IDs. Never raises."""
+    path part from an allow-list, text length, rank-badge count, matched hint
+    words) so its cause shows in the public run log. No page text, title or
+    IDs. Never raises."""
     try:
         try:
             url = await asyncio.wait_for(page.evaluate("() => location.href"), EVAL_TIMEOUT_S)
         except Exception:
             url = ""
-        m = re.match(r"^https?://([^/?#]+)(/[^/?#]*)?", str(url or ""))
-        where = (m.group(1) + (m.group(2) or "/")) if m else "unknown"
-        where = re.sub(r"[^A-Za-z0-9./_-]", "", where)[:60]
+        where = _diagnostic_where(url)
         text = normalize_text(body_text or "")
         hints = [h for h in DIAGNOSTIC_HINTS if h in text]
         badges = len(re.findall(r"#\s?\d{1,3}\b", body_text or ""))
@@ -1526,6 +1567,9 @@ def context_kwargs(locale):
 
 
 async def cmd_run(matrix_entry):
+    # Stamps this run's result file and is "now" for the error streak, so a
+    # slow run and a quick retry after it keep their real distance.
+    run_start = int(time.time())
     sheet_id, drive_folder_id, filtered_folder_id, start, end, markers_id, hkey = decode_matrix_entry(matrix_entry)
     creds = get_credentials()
     sheets_service = build("sheets", "v4", credentials=creds, cache_discovery=False)
@@ -1689,14 +1733,16 @@ async def cmd_run(matrix_entry):
         try:
             history, alerts = read_history(drive_service, markers_id, sheet_id,
                                            datetime.now(timezone.utc) - STREAK_LOOKBACK)
-            alert_keys = streak_alert_keys(error_keys, history, alerts, now=time.time())
+            alert_keys = streak_alert_keys(error_keys, history, alerts, now=run_start)
         except Exception as e:
             print(f"::warning::could not read earlier results (no error-streak alert): {public_text(e)}", flush=True)
+    result_written = False
     try:
         write_result(drive_service, markers_id, sheet_id, hkey, start, end, {
             "found": found_rows, "not_found": not_found_rows, "blocked": blocked_final,
             "error": error_rows, "skipped": skipped_rows},
-            {"error": error_keys, "ok": ok_keys})
+            {"error": error_keys, "ok": ok_keys}, unix_time=run_start)
+        result_written = True
     except Exception as e:
         print(f"::warning::could not write result file: {public_text(e)}", flush=True)
     if deferred:
@@ -1729,6 +1775,12 @@ async def cmd_run(matrix_entry):
         else:
             # Red run: the workflow's alert job then reports it instead.
             raise RuntimeError("row-error alert could not be posted to Slack")
+    if failed_rows and not result_written:
+        # Without this run's result, later runs cannot see the error streak,
+        # so a Drive outage would stay green and silent. Red run: the
+        # workflow's alert job reports it.
+        raise RuntimeError(f"{len(failed_rows)} row error(s) and the result file could not be written "
+                           f"(no error-streak tracking)")
     if errors or deferred:
         # No marker and exit 0: the next trigger this hour (the :25 retry)
         # reruns this chunk and skips the rows that already have a screenshot.
