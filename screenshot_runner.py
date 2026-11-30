@@ -24,7 +24,7 @@ from urllib.parse import urlsplit
 from datetime import datetime, timedelta, timezone
 from zoneinfo import ZoneInfo
 
-from PIL import Image, ImageDraw, ImageFont
+from PIL import Image, ImageDraw, ImageFont, ImageStat
 from google.oauth2.service_account import Credentials
 from googleapiclient.discovery import build
 from googleapiclient.errors import HttpError
@@ -84,6 +84,16 @@ BLOCKED_MARKERS = (
     "request was throttled",
     "to discuss automated access to amazon data",
     "click the button below to continue shopping",
+    # The same captcha page on the German, French, Italian and Spanish
+    # stores. Wording as matched on Amazon's live pages by the open-source
+    # stock checker streetmerchant (src/store/model/amazon-{de,fr,it,es}.ts,
+    # github.com/jef/streetmerchant), not seen by us directly. Only the
+    # captcha prompt, never a generic phrase a normal page could contain.
+    "geben sie die unten angezeigten zeichen ein",
+    "geben sie die zeichen unten ein",
+    "entrez les caractères que vous voyez ci-dessous",
+    "inserisci i caratteri visualizzati nello spazio sottostante",
+    "introduzca los caracteres que ve a continuación",
 )
 MATRIX_SEP = "|"
 # Drive folder (inside DRIVE_FOLDER_ID) holding one small marker file per
@@ -298,6 +308,23 @@ def add_url_banner(png_bytes, url):
     out = io.BytesIO()
     banner.save(out, format="PNG")
     return out.getvalue()
+
+
+# Grayscale standard deviation below which a screenshot counts as blank. A
+# plain white or single-colour page is 0; one line of small text on white is
+# about 2.5; a sparse synthetic chart page (header, four covers, text) is
+# about 66, and a real Top 100 page has far more contrast than that.
+BLANK_STDDEV = 2.0
+
+
+def is_blank_screenshot(png_bytes):
+    """True if the image is (nearly) one flat colour. An unreadable image is
+    not called blank here (the banner step reports it)."""
+    try:
+        img = Image.open(io.BytesIO(png_bytes)).convert("L")
+        return ImageStat.Stat(img).stddev[0] < BLANK_STDDEV
+    except Exception:
+        return False
 
 
 META_BAR_HEIGHT = 28
@@ -683,8 +710,21 @@ def read_results(drive_service, markers_id, sheet_id, since_utc):
     (by the unix time at the end of the name, then the hour key), as dicts:
     hour, time, outcomes, error_keys, ok_keys. Malformed files are ignored;
     files without URL keys (older format) have empty key sets."""
+    return read_history(drive_service, markers_id, sheet_id, since_utc)[0]
+
+
+def alert_marker_name(sheet_id, unix_time):
+    return f"alerted_{sheet_id}_{unix_time}"
+
+
+def read_history(drive_service, markers_id, sheet_id, since_utc):
+    """(results, alerts) of one book since since_utc from one Drive listing.
+    results: see read_results. alerts: streak-alert markers, as dicts with
+    time and keys (the URL keys that alert named), oldest first."""
     since_utc = since_utc.astimezone(timezone.utc)
     prefix = f"result_{sheet_id}_"
+    alert_prefix = alert_marker_name(sheet_id, "")
+    alerts = []
     q = (
         f"'{markers_id}' in parents and trashed = false and "
         f"createdTime >= '{since_utc.strftime('%Y-%m-%dT%H:%M:%SZ')}'"
@@ -704,6 +744,15 @@ def read_results(drive_service, markers_id, sheet_id, since_utc):
         res = drive_service.files().list(**kwargs).execute(num_retries=READ_RETRIES)
         for f in res.get("files", []):
             name = f.get("name", "")
+            if name.startswith(alert_prefix) and name[len(alert_prefix):].isdigit():
+                try:
+                    keys = json.loads(f.get("description") or "").get("keys", [])
+                except (ValueError, AttributeError):
+                    continue
+                if isinstance(keys, list):
+                    alerts.append({"time": int(name[len(alert_prefix):]),
+                                   "keys": {k for k in keys if isinstance(k, str)}})
+                continue
             if not name.startswith(prefix):
                 continue
             hour = name[len(prefix):].split("_")[0]
@@ -729,26 +778,52 @@ def read_results(drive_service, markers_id, sheet_id, since_utc):
         page_token = res.get("nextPageToken")
         if not page_token:
             out.sort(key=lambda r: (r["time"], r["hour"]))
-            return out
+            alerts.sort(key=lambda a: a["time"])
+            return out, alerts
 
 
 # How far back a run looks for a URL's earlier results (covers at least three
 # runs even when run_hours has only one or two hours a day).
 STREAK_LOOKBACK = timedelta(days=4)
+# Results closer together than this are one throttle, not two runs: GitHub's
+# own schedule sometimes fires minutes before the external trigger.
+STREAK_MIN_GAP_S = 10 * 60
 
 
-def streak_alert_keys(current_error_keys, history):
+def streak_alert_keys(current_error_keys, history, alerts=(), now=None):
     """URL keys whose error streak reaches two with this run: the URL errored
     now and in the latest earlier result that contains it, but not in the one
     before that (or there is none). history is oldest first; results without
     the URL (other chunks, older-format files) are skipped. A longer streak
-    stays quiet; a clean result resets it."""
+    stays quiet; a clean result resets it.
+
+    With now (unix time), each counted result must be at least
+    STREAK_MIN_GAP_S older than the run counted after it (this run first),
+    so a burst of runs minutes apart counts once.
+
+    alerts are earlier streak-alert markers. A key already alerted after its
+    latest clean result stays quiet, even when the alerting run's own result
+    file could not be written (history would then still look like a first
+    error)."""
     out = set()
     for key in current_error_keys:
         seen = [r for r in history if key in r["error_keys"] or key in r["ok_keys"]]
-        if not seen or key not in seen[-1]["error_keys"]:
+        if now is None:
+            chain = seen[::-1][:2]
+        else:
+            chain, last = [], now
+            for r in reversed(seen):
+                if last - r.get("time", 0) >= STREAK_MIN_GAP_S:
+                    chain.append(r)
+                    last = r.get("time", 0)
+                    if len(chain) == 2:
+                        break
+        if not chain or key not in chain[0]["error_keys"]:
             continue
-        if len(seen) >= 2 and key in seen[-2]["error_keys"]:
+        if len(chain) >= 2 and key in chain[1]["error_keys"]:
+            continue
+        last_ok = max((r.get("time", 0) for r in seen if key in r["ok_keys"]), default=None)
+        if any(key in a["keys"] and (last_ok is None or a["time"] > last_ok) for a in alerts):
             continue
         out.add(key)
     return out
@@ -899,18 +974,26 @@ def post_daily_digest(drive_service, sheets_service, drive_folder_id, jobs, run_
 
 
 STILL_NOT_FOUND_AFTER = timedelta(hours=48)
+# Before 30 Nov 2026 the once-ever marker was stillnotfound_<sheet id>, with
+# no start date. Such a marker still counts as sent for windows that started
+# before this date; a later window of the same sheet can alert again.
+LEGACY_NOT_FOUND_CUTOFF = datetime(2026, 11, 30, tzinfo=timezone.utc)
 
 
 def post_still_not_found(drive_service, sheets_service, drive_folder_id, jobs, now_utc,
                          max_seconds=DIGEST_MAX_SECONDS, clock=time.monotonic):
-    """One Slack warning ever per book that is inside its window, started at
-    least 48 h ago, has result files saying its keyword was not in the list,
-    and has no screenshot since its start (no found or skipped row in any
-    result, no file in its folder). A Drive marker stillnotfound_<sheet id>
-    keeps it to one message. Returns how many warnings went out. Errors for
-    one book only warn; the caller also keeps dispatch safe from the rest.
-    Books left when max_seconds is used up are checked by the next dispatch,
-    so a slow Drive never pushes dispatch past its job timeout."""
+    """One Slack warning per book window that is open, started at least 48 h
+    ago, has result files saying its keyword was not in the list, and has no
+    screenshot since its start (no found or skipped row in any result, no
+    file in its folder). Markers are keyed by sheet id and the window's start
+    (UTC, like hour_key), so a sheet reused for a later promo is checked
+    afresh: stillnotfound_<sheet>_<start> once the warning went out, and
+    found_<sheet>_<start> once the book had any screenshot, so later
+    dispatches skip it without reading its results. Returns how many
+    warnings went out. Errors for one book only warn; the caller also keeps
+    dispatch safe from the rest. Books left when max_seconds is used up are
+    checked by the next dispatch, so a slow Drive never pushes dispatch past
+    its job timeout."""
     sent = 0
     seen = set()
     markers_id = None
@@ -929,18 +1012,35 @@ def post_still_not_found(drive_service, sheets_service, drive_folder_id, jobs, n
         try:
             if markers_id is None:
                 markers_id = find_or_create_subfolder(drive_service, drive_folder_id, MARKERS_FOLDER)
-            marker = f"stillnotfound_{sheet_id}"
+            start_utc = job["start"].astimezone(timezone.utc)
+            start_key = start_utc.strftime("%Y%m%dT%H%MZ")
+            marker = f"stillnotfound_{sheet_id}_{start_key}"
+            found_marker = f"found_{sheet_id}_{start_key}"
+            if find_file_by_name(drive_service, markers_id, found_marker):
+                continue
             if find_file_by_name(drive_service, markers_id, marker):
                 continue
-            start_utc = job["start"].astimezone(timezone.utc)
+            if start_utc < LEGACY_NOT_FOUND_CUTOFF and find_file_by_name(
+                    drive_service, markers_id, f"stillnotfound_{sheet_id}"):
+                continue
+
+            def mark_found():
+                try:
+                    write_marker(drive_service, markers_id, found_marker, now_utc.isoformat())
+                except Exception as e:
+                    print(f"::warning::found marker for sheet {sheet_id[:8]} not written "
+                          f"({public_text(e)})", flush=True)
+
             results = results_since(drive_service, markers_id, sheet_id, start_utc)
+            if any(o.get("found") or o.get("skipped") for _, o in results):
+                mark_found()
+                continue
             if not any(o.get("not_found") for _, o in results):
                 continue  # nothing says "not in the list" (no runs yet, or only errors)
-            if any(o.get("found") or o.get("skipped") for _, o in results):
-                continue
             title = get_sheet_title(sheets_service, sheet_id)
             folder_id = find_subfolder(drive_service, drive_folder_id, title)
             if folder_id and files_since(drive_service, folder_id, start_utc):
+                mark_found()
                 continue
             if not notify_slack(f":warning: {title}: not found on any chart 48 h after its start; "
                                 f"check the sheet's keywords and URLs (Top 100 Free, tf=1)."):
@@ -1149,8 +1249,14 @@ def normalize_text(text):
     return (text or "").translate(_QUOTE_MAP).lower()
 
 
+def normalize_for_matching(text):
+    """normalize_text plus any whitespace run (line break, non-breaking or
+    narrow space, double space) as one space, like keyword_pattern."""
+    return re.sub(r"\s+", " ", normalize_text(text)).strip()
+
+
 def keyword_in_text(keyword, body_text):
-    return normalize_text(keyword) in normalize_text(body_text)
+    return normalize_for_matching(keyword) in normalize_for_matching(body_text)
 
 
 def keyword_pattern(keyword):
@@ -1173,7 +1279,7 @@ def keyword_pattern(keyword):
 
 
 def is_blocked_page(body_text):
-    low = (body_text or "").lower()
+    low = normalize_for_matching(body_text)
     return any(m in low for m in BLOCKED_MARKERS)
 
 
@@ -1270,6 +1376,31 @@ async def _load_clearing_block(page, url):
     return body_text
 
 
+DIAGNOSTIC_CHARS = 150
+
+
+async def _print_page_diagnostic(page, keyword, body_text):
+    """Log the page title and the start of its text, so the cause of an
+    unexpected page shows in the run log. The log is public: the keyword
+    (book title) is cut out and the rest goes through public_text. Never
+    raises."""
+    try:
+        try:
+            title = await asyncio.wait_for(page.evaluate("() => document.title"), EVAL_TIMEOUT_S)
+        except Exception:
+            title = ""
+        pattern = keyword_pattern(keyword)
+
+        def clean(text, limit):
+            text = re.sub(r"\s+", " ", str(text or "")[:5000]).strip()
+            return public_text(pattern.sub("<keyword>", text), limit)
+
+        print(f"  diagnostic: title={clean(title, 100)!r} text={clean(body_text, DIAGNOSTIC_CHARS)!r}",
+              flush=True)
+    except Exception:
+        pass
+
+
 async def process_row(page, row, drive_service, drive_folder_id, filtered_folder_id, sheet_label):
     """Returns True if a screenshot was uploaded, False if the keyword was not
     on the page. Raises RowError when the row could not be checked."""
@@ -1297,6 +1428,7 @@ async def process_row(page, row, drive_service, drive_folder_id, filtered_folder
             # Not a normal bestseller list (changed layout, redirect, error
             # page): an error, so it is retried (and alerts if it repeats), not a
             # quiet "not found".
+            await _print_page_diagnostic(page, keyword, body_text)
             raise RowError("page does not look like a bestseller list")
         print("  keyword not found", flush=True)
         return False
@@ -1327,6 +1459,8 @@ async def process_row(page, row, drive_service, drive_folder_id, filtered_folder
         raw_png = await page.screenshot(full_page=False)
     except Exception as e:
         raise RowError(f"screenshot failed: {e}") from e
+    if is_blank_screenshot(raw_png):  # before the banners, which add contrast
+        raise RowError("screenshot looks blank")
     captured_at = datetime.now(timezone.utc)
     try:
         png = add_meta_banner(add_url_banner(raw_png, page.url), row["category"], captured_at)
@@ -1549,9 +1683,9 @@ async def cmd_run(matrix_entry):
     if error_keys:
         # Read before this run's result is written: history is earlier runs only.
         try:
-            history = read_results(drive_service, markers_id, sheet_id,
-                                   datetime.now(timezone.utc) - STREAK_LOOKBACK)
-            alert_keys = streak_alert_keys(error_keys, history)
+            history, alerts = read_history(drive_service, markers_id, sheet_id,
+                                           datetime.now(timezone.utc) - STREAK_LOOKBACK)
+            alert_keys = streak_alert_keys(error_keys, history, alerts, now=time.time())
         except Exception as e:
             print(f"::warning::could not read earlier results (no error-streak alert): {public_text(e)}", flush=True)
     try:
@@ -1576,9 +1710,21 @@ async def cmd_run(matrix_entry):
         alert_rows = [i for i in failed_rows if row_keys[i] in alert_keys]
         first = next((e for e in errors if e.startswith(f"row {alert_rows[0]}:")), errors[0] if errors else "")
         word = "row" if len(alert_rows) == 1 else "rows"
-        notify_slack(f":warning: Screenshots for {title}: {word} {_row_list(alert_rows)} failed twice in a row "
-                     f"(first error: {first[:200]}). Later runs keep retrying; the daily digest lists rows "
-                     f"still failing.")
+        if notify_slack(f":warning: Screenshots for {title}: {word} {_row_list(alert_rows)} failed twice in a row "
+                        f"(first error: {first[:200]}). Later runs keep retrying; the daily digest lists rows "
+                        f"still failing."):
+            # A separate marker (not the result file) records the alert, so a
+            # result file that fails to write cannot make later runs alert again.
+            try:
+                write_marker(drive_service, markers_id, alert_marker_name(sheet_id, int(time.time())),
+                             "URL keys of a sent streak alert are in this file's description",
+                             json.dumps({"keys": sorted(alert_keys)}))
+            except Exception as e:
+                print(f"::warning::could not record the streak alert (it may repeat): {public_text(e)}",
+                      flush=True)
+        else:
+            # Red run: the workflow's alert job then reports it instead.
+            raise RuntimeError("row-error alert could not be posted to Slack")
     if errors or deferred:
         # No marker and exit 0: the next trigger this hour (the :25 retry)
         # reruns this chunk and skips the rows that already have a screenshot.

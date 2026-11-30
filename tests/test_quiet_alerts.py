@@ -30,7 +30,7 @@ def clock(monkeypatch):
     t = [1_800_000_000]
 
     def now():
-        t[0] += 100
+        t[0] += 3600  # runs an hour apart: the 10-minute burst rule must not merge them
         return t[0]
 
     monkeypatch.setattr(sr.time, "time", now)
@@ -236,7 +236,7 @@ def test_old_format_result_files_never_count_toward_a_streak(monkeypatch, sent, 
 def test_history_read_failure_is_silent_and_run_stays_green(monkeypatch, sent, clock, capsys):
     drive, entry, hkey = _setup_run(monkeypatch, _rows("https://a/1"), {"https://a/1": "RAISE"})
     asyncio.run(sr.cmd_run(entry))
-    monkeypatch.setattr(sr, "read_results", lambda *a, **k: (_ for _ in ()).throw(RuntimeError("drive")))
+    monkeypatch.setattr(sr, "read_history", lambda *a, **k: (_ for _ in ()).throw(RuntimeError("drive")))
     asyncio.run(sr.cmd_run(entry))
     assert sent == []
     assert "::warning::could not read earlier results" in capsys.readouterr().out
@@ -330,7 +330,8 @@ def test_still_not_found_alert_fires_once_after_48_hours(slack):
     assert slack == [":warning: Fake Book: not found on any chart 48 h after its start; "
                      "check the sheet's keywords and URLs (Top 100 Free, tf=1)."]
     names = [f["name"] for f in drive.files().files.values() if markers in f["parents"]]
-    assert f"stillnotfound_{SHEET}" in names
+    start_key = jobs[0]["start"].astimezone(UTC).strftime("%Y%m%dT%H%MZ")
+    assert f"stillnotfound_{SHEET}_{start_key}" in names
     assert check(drive, sheets, jobs, now=NOW + timedelta(hours=5)) == 0
     assert len(slack) == 1
 

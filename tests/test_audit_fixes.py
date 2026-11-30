@@ -1,0 +1,301 @@
+"""Fixes from the review of the quiet-alerts change (30 Nov 2026)."""
+
+import asyncio
+import io
+import json
+from datetime import datetime, timedelta, timezone
+
+import pytest
+from PIL import Image, ImageDraw
+
+import screenshot_runner as sr
+from fakes import FakeDrive
+from test_reliability import FakePage, ROW, _setup_run, _pngs
+from test_digest import FOLDER, NOW, SHEET, IST, make_job, make_world, add_result, add_shots
+
+UTC = timezone.utc
+
+
+@pytest.fixture
+def sent(monkeypatch):
+    out = []
+    monkeypatch.setattr(sr, "notify_slack", lambda t: out.append(t) or True)
+    return out
+
+
+@pytest.fixture
+def at(monkeypatch):
+    """A settable unix clock: at[0] is what time.time() returns."""
+    t = [1_800_000_000]
+    monkeypatch.setattr(sr.time, "time", lambda: t[0])
+    return t
+
+
+def _rows(*urls):
+    return [["Fiction", u, "US", "Some Book"] for u in urls]
+
+
+# ---------- 1. whitespace in keyword matching ----------
+
+def test_keyword_in_text_collapses_any_whitespace_run():
+    assert sr.keyword_in_text("Some Book", "#1 Some Book by Jane")
+    assert sr.keyword_in_text("Some  Book ", "#1 Some Book by Jane")
+    assert sr.keyword_in_text("Some Book", "#1 Some\nBook by Jane")
+    assert sr.keyword_in_text("Some Book", "#1 Some   Book")
+    assert not sr.keyword_in_text("Some Book", "#1 SomeBook")
+
+
+# ---------- 2. diagnostic for "does not look like a bestseller list" ----------
+
+class _TitledPage(FakePage):
+    def __init__(self, texts, title):
+        super().__init__(texts)
+        self._title = title
+
+    async def evaluate(self, js, *args):
+        if "document.title" in js:
+            return self._title
+        return await super().evaluate(js, *args)
+
+
+def test_not_a_list_prints_a_sanitized_diagnostic(capsys):
+    body = "Sorry  page\nnot found 404. Visit https://www.example.com/Secret-Title/dp/1 Extraordinarily " + "x" * 300
+    page = _TitledPage([body], "Some Book: Author: Store")
+    with pytest.raises(sr.RowError, match="does not look like a bestseller list"):
+        asyncio.run(sr.process_row(page, ROW, FakeDrive(), "main", "", "L"))
+    out = capsys.readouterr().out
+    line = next(l for l in out.splitlines() if "diagnostic" in l)
+    assert "404" in line and "Extraordinarily" in line and "Sorry page not found" in line
+    assert "Some Book" not in line and "Secret-Title" not in line
+    assert "Store" in line
+    assert len(line) < 400
+
+
+def test_not_a_list_diagnostic_never_raises(capsys):
+    class Broken(FakePage):
+        async def evaluate(self, js, *args):
+            if "document.title" in js:
+                raise RuntimeError("page crashed")
+            return await super().evaluate(js, *args)
+
+    with pytest.raises(sr.RowError, match="does not look like a bestseller list"):
+        asyncio.run(sr.process_row(Broken(["nothing here"]), ROW, FakeDrive(), "main", "", "L"))
+
+
+def test_european_captcha_pages_count_as_blocked():
+    for text in ("Geben Sie die unten angezeigten Zeichen ein",
+                 "Entrez les caractères que vous voyez ci-dessous",
+                 "Inserisci i caratteri visualizzati nello spazio sottostante",
+                 "Introduzca los caracteres que ve a continuación"):
+        assert sr.is_blocked_page("Amazon\n" + text + "\n")
+
+
+# ---------- 3. streak alert that cannot be posted makes the run red ----------
+
+def test_failed_streak_alert_fails_the_run(monkeypatch, at, capsys):
+    monkeypatch.setattr(sr, "notify_slack", lambda t: False)
+    drive, entry, _ = _setup_run(monkeypatch, _rows("https://a/1"), {"https://a/1": "RAISE"})
+    asyncio.run(sr.cmd_run(entry))  # first error: no alert due, green
+    at[0] += 3600
+    monkeypatch.setattr(sr.sys, "argv", ["screenshot_runner.py", "run", "--job", entry])
+    with pytest.raises(SystemExit) as e:
+        sr.main()
+    assert e.value.code == 1
+    out = capsys.readouterr().out
+    assert "::error::" in out and "Slack" in out and "Book" not in out
+    results = [f for f in drive.files().files.values() if f["name"].startswith("result_")]
+    assert len(results) == 2  # the result file is still written first
+
+
+# ---------- 4. no repeat alerts while result writes keep failing ----------
+
+def _fail_result_writes(monkeypatch):
+    real = sr.write_marker
+
+    def flaky(d, markers_id, name, text, description=None):
+        if name.startswith("result_"):
+            raise RuntimeError("drive down")
+        return real(d, markers_id, name, text, description)
+
+    monkeypatch.setattr(sr, "write_marker", flaky)
+
+
+def test_streak_alert_not_repeated_while_result_writes_fail(monkeypatch, sent, at):
+    drive, entry, _ = _setup_run(monkeypatch, _rows("https://a/1"), {"https://a/1": "RAISE"})
+    asyncio.run(sr.cmd_run(entry))  # result written
+    _fail_result_writes(monkeypatch)
+    for _ in range(4):  # 2nd..5th error, none of their results written
+        at[0] += 3600
+        asyncio.run(sr.cmd_run(entry))
+    assert len(sent) == 1
+
+
+def test_new_streak_after_recovery_alerts_despite_old_alert_marker(monkeypatch, sent, at):
+    texts = {"https://a/1": "RAISE"}
+    drive, entry, _ = _setup_run(monkeypatch, _rows("https://a/1"), texts)
+    monkeypatch.setattr(sr, "taken_since", lambda *a, **k: set())
+    for t in ("RAISE", "RAISE", "#1 Some Book", "RAISE", "RAISE"):
+        texts["https://a/1"] = t
+        at[0] += 3600
+        asyncio.run(sr.cmd_run(entry))
+    assert len(sent) == 2
+
+
+def test_alert_marker_is_not_read_as_a_result(monkeypatch, sent, at):
+    drive, entry, _ = _setup_run(monkeypatch, _rows("https://a/1"), {"https://a/1": "RAISE"})
+    asyncio.run(sr.cmd_run(entry))
+    at[0] += 3600
+    asyncio.run(sr.cmd_run(entry))
+    assert len(sent) == 1
+    names = [f["name"] for f in drive.files().files.values()]
+    assert any(n.startswith("alerted_S_") for n in names)
+    got = sr.results_since(drive, "mk", "S", datetime.now(UTC) - timedelta(hours=1))
+    assert len(got) == 2
+
+
+# ---------- 5. runs minutes apart count as one ----------
+
+def _h(t, error=(), ok=()):
+    return {"time": t, "error_keys": set(error), "ok_keys": set(ok)}
+
+
+def test_streak_ignores_a_result_less_than_ten_minutes_old():
+    k, now = "k1", 10_000
+    assert sr.streak_alert_keys({k}, [_h(now - 240, error=[k])], now=now) == set()
+    assert sr.streak_alert_keys({k}, [_h(now - 600, error=[k])], now=now) == {k}
+    # the too-recent one is skipped; the one before it is "previous"
+    assert sr.streak_alert_keys({k}, [_h(now - 3600, error=[k]), _h(now - 240, error=[k])], now=now) == {k}
+    assert sr.streak_alert_keys({k}, [_h(now - 3600, ok=[k]), _h(now - 240, error=[k])], now=now) == set()
+
+
+def test_burst_then_spaced_error_alerts_once(monkeypatch, sent, at):
+    texts = {"https://a/1": "RAISE"}
+    drive, entry, _ = _setup_run(monkeypatch, _rows("https://a/1"), texts)
+    monkeypatch.setattr(sr, "taken_since", lambda *a, **k: set())
+    base = at[0]
+    texts["https://a/1"] = "#1 Some Book"
+    asyncio.run(sr.cmd_run(entry))                 # 11:41 ok
+    texts["https://a/1"] = "RAISE"
+    at[0] = base + 3600 - 240
+    asyncio.run(sr.cmd_run(entry))                 # 12:37 error (GitHub's own schedule)
+    at[0] = base + 3600
+    asyncio.run(sr.cmd_run(entry))                 # 12:41 error, 4 min later: same throttle
+    assert sent == []
+    at[0] = base + 7200
+    asyncio.run(sr.cmd_run(entry))                 # 13:41 error: second spaced failure
+    assert len(sent) == 1
+
+
+# ---------- 6. blank screenshots ----------
+
+def _png(img):
+    b = io.BytesIO()
+    img.save(b, format="PNG")
+    return b.getvalue()
+
+
+def _chart_like():
+    """White page with a header bar, cover blocks and lines of text: much
+    sparser than a real Top 100 page, so a safe lower bound."""
+    img = Image.new("RGB", (1440, 900), "white")
+    d = ImageDraw.Draw(img)
+    d.rectangle((0, 0, 1440, 60), fill=(19, 25, 33))
+    for i in range(4):
+        x = 80 + i * 330
+        d.rectangle((x, 140, x + 120, 320), fill=(90, 120, 160))
+        for j in range(4):
+            d.text((x, 340 + j * 20), "#%d Some Title by Author" % (i + 1), fill="black")
+    return img
+
+
+def test_blank_screenshot_detection():
+    assert sr.is_blank_screenshot(_png(Image.new("RGB", (1440, 900), "white")))
+    assert sr.is_blank_screenshot(_png(Image.new("RGB", (1440, 900), (40, 40, 40))))
+    assert not sr.is_blank_screenshot(_png(_chart_like()))
+    assert not sr.is_blank_screenshot(b"not a png")  # unreadable: not called blank
+
+
+def test_blank_screenshot_is_a_row_error_and_not_uploaded():
+    class BlankPage(FakePage):
+        async def screenshot(self, full_page=False):
+            return _png(Image.new("RGB", (1440, 900), "white"))
+
+    drive = FakeDrive()
+    with pytest.raises(sr.RowError, match="screenshot looks blank"):
+        asyncio.run(sr.process_row(BlankPage(["#4 Some Book"]), ROW, drive, "main", "filt", "L"))
+    assert drive.files().files == {}
+
+
+# ---------- 7. still-not-found markers ----------
+
+def _start_ago(hours, now=NOW):
+    return (now.astimezone(IST) - timedelta(hours=hours)).strftime("%Y-%m-%d %H:%M")
+
+
+def _marker_names(drive, markers):
+    return [f["name"] for f in drive.files().files.values() if markers in f["parents"]]
+
+
+def _list_calls(drive):
+    return sum(1 for c in drive.files().calls if c[0] == "list")
+
+
+def check(drive, sheets, jobs, now=NOW):
+    return sr.post_still_not_found(drive, sheets, FOLDER, jobs, now)
+
+
+def test_found_book_is_marked_and_later_checks_skip_it(sent):
+    drive, sheets, _, markers = make_world(n_rows=3)
+    add_result(drive, markers, 0, {"not_found": [1, 3], "found": [2]})
+    job = make_job(start=_start_ago(50))
+    assert check(drive, sheets, [job]) == 0
+    found = [n for n in _marker_names(drive, markers) if n.startswith(f"found_{SHEET}_")]
+    assert len(found) == 1
+    before = _list_calls(drive)
+    assert check(drive, sheets, [job], now=NOW + timedelta(hours=1)) == 0
+    # only marker lookups (folder + not-found marker + found marker), no results listing
+    assert _list_calls(drive) - before <= 3
+    assert sent == []
+
+
+def test_book_with_a_screenshot_file_is_marked_found(sent):
+    drive, sheets, book, markers = make_world(n_rows=3)
+    add_result(drive, markers, 0, {"not_found": [1, 2, 3]})
+    add_shots(drive, book, 1, age_h=10)
+    assert check(drive, sheets, [make_job(start=_start_ago(50))]) == 0
+    assert any(n.startswith(f"found_{SHEET}_") for n in _marker_names(drive, markers))
+
+
+def test_no_found_marker_without_evidence(sent):
+    drive, sheets, _, markers = make_world(n_rows=3)  # no results at all yet
+    assert check(drive, sheets, [make_job(start=_start_ago(50))]) == 0
+    assert not any(n.startswith("found_") for n in _marker_names(drive, markers))
+
+
+def test_still_not_found_marker_is_keyed_by_start_so_a_reused_sheet_alerts_again(sent):
+    drive, sheets, _, markers = make_world(n_rows=3)
+    add_result(drive, markers, 0, {"not_found": [1, 2, 3]})
+    first = make_job(start=_start_ago(50))
+    assert check(drive, sheets, [first]) == 1
+    assert check(drive, sheets, [first], now=NOW + timedelta(hours=3)) == 0
+    # the same sheet reused for a later promo
+    later_now = NOW + timedelta(days=10)
+    second = make_job(start=_start_ago(50, later_now))
+    add_result(drive, markers, 0, {"not_found": [1, 2, 3]})
+    for f in drive.files().files.values():  # result created inside the new window
+        if f["name"].startswith("result_"):
+            f["createdTime"] = later_now - timedelta(hours=1)
+    assert check(drive, sheets, [second], now=later_now) == 1
+    assert len(sent) == 2
+
+
+def test_legacy_marker_counts_for_windows_before_the_cutoff_only(sent):
+    drive, sheets, _, markers = make_world(n_rows=3)
+    add_result(drive, markers, 0, {"not_found": [1, 2, 3]})
+    drive.files().add(f"stillnotfound_{SHEET}", markers, "text/plain")
+    assert check(drive, sheets, [make_job(start=_start_ago(50))]) == 0  # NOW is before the cutoff
+    later_now = sr.LEGACY_NOT_FOUND_CUTOFF + timedelta(days=3)
+    for f in drive.files().files.values():
+        if f["name"].startswith("result_"):
+            f["createdTime"] = later_now - timedelta(hours=1)
+    assert check(drive, sheets, [make_job(start=_start_ago(50, later_now))], now=later_now) == 1

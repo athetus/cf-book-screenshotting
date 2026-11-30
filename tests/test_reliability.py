@@ -298,8 +298,12 @@ class FakePage:
         from PIL import Image
         import io
 
+        from PIL import ImageDraw
+
         b = io.BytesIO()
-        Image.new("RGB", (40, 30)).save(b, format="PNG")
+        img = Image.new("RGB", (40, 30), "white")
+        ImageDraw.Draw(img).rectangle((5, 5, 20, 25), fill="black")  # not blank
+        img.save(b, format="PNG")
         return b.getvalue()
 
 
