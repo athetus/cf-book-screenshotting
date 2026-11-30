@@ -901,16 +901,20 @@ def post_daily_digest(drive_service, sheets_service, drive_folder_id, jobs, run_
 STILL_NOT_FOUND_AFTER = timedelta(hours=48)
 
 
-def post_still_not_found(drive_service, sheets_service, drive_folder_id, jobs, now_utc):
+def post_still_not_found(drive_service, sheets_service, drive_folder_id, jobs, now_utc,
+                         max_seconds=DIGEST_MAX_SECONDS, clock=time.monotonic):
     """One Slack warning ever per book that is inside its window, started at
     least 48 h ago, has result files saying its keyword was not in the list,
     and has no screenshot since its start (no found or skipped row in any
     result, no file in its folder). A Drive marker stillnotfound_<sheet id>
     keeps it to one message. Returns how many warnings went out. Errors for
-    one book only warn; the caller also keeps dispatch safe from the rest."""
+    one book only warn; the caller also keeps dispatch safe from the rest.
+    Books left when max_seconds is used up are checked by the next dispatch,
+    so a slow Drive never pushes dispatch past its job timeout."""
     sent = 0
     seen = set()
     markers_id = None
+    started = clock()
     for job in jobs:
         sheet_id = job["sheet_id"]
         if sheet_id in seen or not (job["start"] <= now_utc <= job["stop"]):
@@ -918,6 +922,10 @@ def post_still_not_found(drive_service, sheets_service, drive_folder_id, jobs, n
         if now_utc - job["start"] < STILL_NOT_FOUND_AFTER:
             continue
         seen.add(sheet_id)
+        if clock() - started > max_seconds:
+            print("::warning::still-not-found check hit its time limit; the rest wait for the next dispatch",
+                  flush=True)
+            break
         try:
             if markers_id is None:
                 markers_id = find_or_create_subfolder(drive_service, drive_folder_id, MARKERS_FOLDER)

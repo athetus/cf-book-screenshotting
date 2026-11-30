@@ -417,3 +417,13 @@ def test_dispatch_survives_still_not_found_failure(monkeypatch, tmp_path, capsys
     sr.cmd_dispatch()
     assert "has_jobs=true" in out.read_text()
     assert "::warning::still-not-found check failed" in capsys.readouterr().out
+
+
+def test_still_not_found_stops_checking_books_after_its_deadline(slack, capsys):
+    drive, sheets, _, _, jobs = _not_found_world()
+    other = make_job(start=_start_ago(50), sheet_id="OTHER")
+    ticks = iter([0, 0, 100, 100, 100])
+    got = sr.post_still_not_found(drive, sheets, FOLDER, jobs + [other], NOW,
+                                  max_seconds=50, clock=lambda: next(ticks))
+    assert got == 1 and len(slack) == 1  # the first book was checked, the second skipped
+    assert "time limit" in capsys.readouterr().out
