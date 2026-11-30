@@ -97,6 +97,7 @@ def test_european_block_pages_count_as_blocked():
 def test_failed_streak_alert_fails_the_run(monkeypatch, at, capsys):
     monkeypatch.setattr(sr, "notify_slack", lambda t: False)
     drive, entry, _ = _setup_run(monkeypatch, _rows("https://a/1"), {"https://a/1": "RAISE"})
+    monkeypatch.setenv("SLACK_WEBHOOK_URL", "http://127.0.0.1:9/configured")  # set, but the post fails
     asyncio.run(sr.cmd_run(entry))  # first error: no alert due, green
     at[0] += 3600
     monkeypatch.setattr(sr.sys, "argv", ["screenshot_runner.py", "run", "--job", entry])
@@ -292,16 +293,12 @@ def test_still_not_found_marker_is_keyed_by_start_so_a_reused_sheet_alerts_again
     assert len(sent) == 2
 
 
-def test_legacy_marker_counts_for_windows_before_the_cutoff_only(sent):
+def test_bare_sheet_marker_from_an_unreleased_format_is_ignored(sent):
     drive, sheets, _, markers = make_world(n_rows=3)
     add_result(drive, markers, 0, {"not_found": [1, 2, 3]})
     drive.files().add(f"stillnotfound_{SHEET}", markers, "text/plain")
-    assert check(drive, sheets, [make_job(start=_start_ago(50))]) == 0  # NOW is before the cutoff
-    later_now = sr.LEGACY_NOT_FOUND_CUTOFF + timedelta(days=3)
-    for f in drive.files().files.values():
-        if f["name"].startswith("result_"):
-            f["createdTime"] = later_now - timedelta(hours=1)
-    assert check(drive, sheets, [make_job(start=_start_ago(50, later_now))], now=later_now) == 1
+    assert check(drive, sheets, [make_job(start=_start_ago(50))]) == 1
+    assert not hasattr(sr, "LEGACY_NOT_FOUND_CUTOFF")
 
 
 # ---------- 8. second review (30 Nov 2026) ----------
@@ -373,3 +370,83 @@ def test_results_are_stamped_with_the_run_start(monkeypatch, sent, at):
     at[0] = base + 15 * 60
     asyncio.run(sr.cmd_run(entry))   # starts 15 minutes after the first: a separate run
     assert len(sent) == 1
+
+
+# ---------- 9. third review (30 Nov 2026) ----------
+
+def _digest(drive, sheets, jobs, now=NOW):
+    return sr.post_daily_digest(drive, sheets, FOLDER, jobs, [9, 19], now)
+
+
+def test_digest_does_not_flag_a_book_that_ranked_earlier_in_its_window(sent):
+    drive, sheets, book, _ = make_world()
+    add_shots(drive, book, 2, age_h=60)  # ranked on day 2, nothing in the last 24 h
+    _digest(drive, sheets, [make_job(start=_start_ago(96))])
+    assert "0 screenshots saved" in sent[0] and "NO screenshots" not in sent[0]
+
+
+def test_digest_flags_a_book_never_found_since_its_start(sent):
+    drive, sheets, book, _ = make_world()
+    add_shots(drive, book, 2, age_h=80)  # before this window started: does not count
+    _digest(drive, sheets, [make_job(start=_start_ago(50))])
+    assert "NO screenshots yet" in sent[0]
+
+
+def test_digest_reads_the_window_start_in_utc(sent):
+    drive, sheets, book, _ = make_world()
+    add_shots(drive, book, 1, age_h=93)  # 3 h after an IST start 96 h ago
+    _digest(drive, sheets, [make_job(start=_start_ago(96))])
+    assert "NO screenshots" not in sent[0]
+
+
+def test_digest_found_marker_or_found_result_counts_as_ranked(sent):
+    drive, sheets, _, markers = make_world()
+    job = make_job(start=_start_ago(96))
+    drive.files().add(sr.found_marker_name(SHEET, job["start"]), markers, "text/plain")
+    _digest(drive, sheets, [job])
+    assert "NO screenshots" not in sent[0]
+    drive, sheets, _, markers = make_world()
+    add_result(drive, markers, 0, {"found": [1]}, age_h=70)  # screenshot later moved away
+    _digest(drive, sheets, [make_job(start=_start_ago(96))])
+    assert "NO screenshots" not in sent[1]
+
+
+def test_digest_since_start_check_failure_still_posts_and_flags(sent, monkeypatch, capsys):
+    drive, sheets, book, _ = make_world()
+    add_shots(drive, book, 2, age_h=60)
+    real = sr.files_since
+
+    def flaky(d, folder_id, since):
+        if since < NOW - timedelta(hours=25):
+            raise RuntimeError("drive down")
+        return real(d, folder_id, since)
+
+    monkeypatch.setattr(sr, "files_since", flaky)
+    assert _digest(drive, sheets, [make_job(start=_start_ago(96))]) is True
+    assert "NO screenshots yet" in sent[0]
+    assert "::warning::" in capsys.readouterr().out
+
+
+def test_refused_alert_without_a_webhook_keeps_the_run_green(monkeypatch, at, capsys):
+    drive, entry, _ = _setup_run(monkeypatch, _rows("https://a/1"), {"https://a/1": "RAISE"})
+    asyncio.run(sr.cmd_run(entry))
+    at[0] += 3600
+    asyncio.run(sr.cmd_run(entry))  # alert due, no webhook: no raise
+    assert "::warning::" in capsys.readouterr().out
+    assert not any(f["name"].startswith("alerted_") for f in drive.files().files.values())
+
+
+def test_keyword_with_a_line_break_matches_across_page_lines():
+    assert sr.keyword_in_text("Quiet\nMind", "#1 The Quiet\nMind Over Matter")
+    assert sr.keyword_in_text("Quiet\r\nMind", "#1 The Quiet\nMind")
+    assert sr.keyword_in_text("Quiet Mind", "#1 The Quiet\nMind")
+    assert not sr.keyword_in_text("Quiet Mind", "#1 The Quiet\nMind Over Matter")
+    assert sr.keyword_pattern("Quiet\nMind").search("#1 The Quiet\nMind")
+
+
+def test_block_markers_match_decomposed_text_and_hyphen_variants():
+    decomposed = "Klicke auf die Schaltfläche unten, um mit dem Einkauf fortzufahren"
+    assert sr.is_blocked_page("Amazon\n" + decomposed)
+    assert sr.is_blocked_page("Cliquez sur le bouton ci‑dessous pour continuer vos achats")
+    assert sr.is_blocked_page("Cliquez sur le bouton ci‐dessous pour continuer vos achats")
+    assert not sr.is_blocked_page("#1 Libro #2 Seguir comprando")

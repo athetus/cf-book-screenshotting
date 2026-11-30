@@ -19,6 +19,7 @@ import re
 import socket
 import sys
 import time
+import unicodedata
 import urllib.request
 from urllib.parse import urlsplit
 from datetime import datetime, timedelta, timezone
@@ -138,11 +139,15 @@ def _drive_quote(s):
 
 # ---------- Slack ----------
 
+def slack_configured():
+    return bool(os.environ.get("SLACK_WEBHOOK_URL", "").strip())
+
+
 def notify_slack(text):
     """Post to SLACK_WEBHOOK_URL if it is set. Never raises."""
-    url = os.environ.get("SLACK_WEBHOOK_URL", "").strip()
-    if not url:
+    if not slack_configured():
         return False
+    url = os.environ["SLACK_WEBHOOK_URL"].strip()
     try:
         req = urllib.request.Request(
             url,
@@ -910,6 +915,37 @@ def expected_runs(job, run_hours, now_utc):
     return count
 
 
+def window_start_key(start):
+    """A job window's start in UTC, as used in marker names."""
+    return start.astimezone(timezone.utc).strftime("%Y%m%dT%H%MZ")
+
+
+def found_marker_name(sheet_id, start):
+    """Marker written once a book window has had any screenshot."""
+    return f"found_{sheet_id}_{window_start_key(start)}"
+
+
+def _ranked_since_start(drive_service, markers_id, folder_id, job):
+    """True if the book has had any screenshot since its window started: a
+    found marker, a file in its folder, or a found or skipped row in a result.
+    The peak is what matters, so a book that ranked and then dropped off is
+    not flagged again. Read only. On a Drive error it warns and returns False
+    (flag), since missing a never-found book costs more than one extra line."""
+    sheet_id = job["sheet_id"]
+    try:
+        if find_file_by_name(drive_service, markers_id, found_marker_name(sheet_id, job["start"])):
+            return True
+        start_utc = job["start"].astimezone(timezone.utc)
+        if folder_id and files_since(drive_service, folder_id, start_utc):
+            return True
+        results = results_since(drive_service, markers_id, sheet_id, start_utc)
+        return any(o.get("found") or o.get("skipped") for _, o in results)
+    except Exception as e:
+        print(f"::warning::digest: sheet {sheet_id[:8]} history since start could not be read "
+              f"({public_text(e)})", flush=True)
+        return False
+
+
 def post_daily_digest(drive_service, sheets_service, drive_folder_id, jobs, run_hours, now_utc,
                       max_seconds=DIGEST_MAX_SECONDS, clock=time.monotonic):
     """Post one Slack message per IST day listing, for each book whose window
@@ -963,7 +999,9 @@ def post_daily_digest(drive_service, sheets_service, drive_folder_id, jobs, run_
         except Exception as e:
             print(f"::warning::digest: sheet {tag} row results could not be read ({public_text(e)})", flush=True)
         line = f"{title}: {saved} screenshots saved in the last 24 h" + (detail or "")
-        if n_rows > 0 and saved == 0 and expected_runs(job, run_hours, now_utc) > 0 and now_utc - job["start"] > DIGEST_ALERT_AFTER:
+        if (n_rows > 0 and saved == 0 and expected_runs(job, run_hours, now_utc) > 0
+                and now_utc - job["start"] > DIGEST_ALERT_AFTER
+                and not _ranked_since_start(drive_service, markers_id, folder_id, job)):
             line = f":warning: {line} - NO screenshots yet"
         lines.append(line)
         lines.extend(warnings)
@@ -977,10 +1015,6 @@ def post_daily_digest(drive_service, sheets_service, drive_folder_id, jobs, run_
 
 
 STILL_NOT_FOUND_AFTER = timedelta(hours=48)
-# Before 30 Nov 2026 the once-ever marker was stillnotfound_<sheet id>, with
-# no start date. Such a marker still counts as sent for windows that started
-# before this date; a later window of the same sheet can alert again.
-LEGACY_NOT_FOUND_CUTOFF = datetime(2026, 11, 30, tzinfo=timezone.utc)
 
 
 def post_still_not_found(drive_service, sheets_service, drive_folder_id, jobs, now_utc,
@@ -1016,15 +1050,11 @@ def post_still_not_found(drive_service, sheets_service, drive_folder_id, jobs, n
             if markers_id is None:
                 markers_id = find_or_create_subfolder(drive_service, drive_folder_id, MARKERS_FOLDER)
             start_utc = job["start"].astimezone(timezone.utc)
-            start_key = start_utc.strftime("%Y%m%dT%H%MZ")
-            marker = f"stillnotfound_{sheet_id}_{start_key}"
-            found_marker = f"found_{sheet_id}_{start_key}"
+            marker = f"stillnotfound_{sheet_id}_{window_start_key(start_utc)}"
+            found_marker = found_marker_name(sheet_id, start_utc)
             if find_file_by_name(drive_service, markers_id, found_marker):
                 continue
             if find_file_by_name(drive_service, markers_id, marker):
-                continue
-            if start_utc < LEGACY_NOT_FOUND_CUTOFF and find_file_by_name(
-                    drive_service, markers_id, f"stillnotfound_{sheet_id}"):
                 continue
 
             def mark_found():
@@ -1267,12 +1297,20 @@ def _normalize_lines(text):
     return re.sub(r" ?\n ?", "\n", text)
 
 
+_LINE_BREAKS = re.compile(r"[\n\r\v\f\x1c-\x1e\x85\u2028\u2029]")
+
+
 def keyword_in_text(keyword, body_text):
     """True when the keyword is on one line of the page text. Any whitespace
-    run in the keyword (a line break too) counts as one space. Whenever this
-    is True, keyword_pattern also matches, so the locator finds the text."""
+    run in the keyword (a line break too) counts as one space. A keyword
+    that itself contains a line break may also match across page lines (any
+    whitespace run as one space), as it did before line-bounded matching.
+    Whenever this is True, keyword_pattern also matches, so the locator
+    finds the text."""
     kw = normalize_for_matching(keyword)
-    return kw in _normalize_lines(body_text)
+    if kw in _normalize_lines(body_text):
+        return True
+    return bool(_LINE_BREAKS.search(keyword or "")) and kw in normalize_for_matching(body_text)
 
 
 def keyword_pattern(keyword):
@@ -1296,9 +1334,25 @@ def keyword_pattern(keyword):
     return re.compile("".join(out), re.I)
 
 
+# Hyphen variants (hyphen, non-breaking hyphen, figure dash, en dash, minus)
+# read as "-" when looking for block page text.
+_HYPHEN_MAP = str.maketrans({c: "-" for c in "\u2010\u2011\u2012\u2013\u2212\ufe63\uff0d"})
+
+
+def _normalize_for_block_check(text):
+    """normalize_for_matching after NFC (so a decomposed umlaut equals the
+    composed one) and with hyphen variants as "-". Only for block markers:
+    keyword matching keeps its own normalization, which keyword_pattern mirrors."""
+    text = unicodedata.normalize("NFC", text or "").translate(_HYPHEN_MAP)
+    return normalize_for_matching(text)
+
+
+_BLOCKED_MARKERS_NORM = tuple(_normalize_for_block_check(m) for m in BLOCKED_MARKERS)
+
+
 def is_blocked_page(body_text):
-    low = normalize_for_matching(body_text)
-    return any(m in low for m in BLOCKED_MARKERS)
+    low = _normalize_for_block_check(body_text)
+    return any(m in low for m in _BLOCKED_MARKERS_NORM)
 
 
 def looks_like_ranked_list(body_text):
@@ -1772,9 +1826,11 @@ async def cmd_run(matrix_entry):
             except Exception as e:
                 print(f"::warning::could not record the streak alert (it may repeat): {public_text(e)}",
                       flush=True)
-        else:
+        elif slack_configured():
             # Red run: the workflow's alert job then reports it instead.
             raise RuntimeError("row-error alert could not be posted to Slack")
+        else:
+            print("::warning::row-error alert not sent: SLACK_WEBHOOK_URL is not set", flush=True)
     if failed_rows and not result_written:
         # Without this run's result, later runs cannot see the error streak,
         # so a Drive outage would stay green and silent. Red run: the
