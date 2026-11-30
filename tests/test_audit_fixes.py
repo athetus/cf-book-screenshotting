@@ -82,12 +82,14 @@ def test_not_a_list_diagnostic_never_raises(capsys):
         asyncio.run(sr.process_row(Broken(["nothing here"]), ROW, FakeDrive(), "main", "", "L"))
 
 
-def test_european_captcha_pages_count_as_blocked():
-    for text in ("Geben Sie die unten angezeigten Zeichen ein",
-                 "Entrez les caractères que vous voyez ci-dessous",
-                 "Inserisci i caratteri visualizzati nello spazio sottostante",
-                 "Introduzca los caracteres que ve a continuación"):
+def test_european_block_pages_count_as_blocked():
+    # Text of Amazon's soft block page on four EU stores (30 Nov 2026).
+    for text in ("Klicke auf die Schaltfl\u00e4che unten, um mit dem Einkauf fortzufahren\nWeiter shoppen",
+                 "Cliquez sur le bouton ci-dessous pour continuer vos achats\nContinuer les achats",
+                 "Fai clic sul pulsante qui sotto per continuare a fare acquisti\nContinua con gli acquisti",
+                 "Haz clic en el bot\u00f3n de abajo para seguir comprando\nSeguir comprando"):
         assert sr.is_blocked_page("Amazon\n" + text + "\n")
+    assert not sr.is_blocked_page("#1 Libro #2 Seguir comprando")  # the button text alone is not enough
 
 
 # ---------- 3. streak alert that cannot be posted makes the run red ----------

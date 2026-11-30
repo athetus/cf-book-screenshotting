@@ -84,16 +84,14 @@ BLOCKED_MARKERS = (
     "request was throttled",
     "to discuss automated access to amazon data",
     "click the button below to continue shopping",
-    # The same captcha page on the German, French, Italian and Spanish
-    # stores. Wording as matched on Amazon's live pages by the open-source
-    # stock checker streetmerchant (src/store/model/amazon-{de,fr,it,es}.ts,
-    # github.com/jef/streetmerchant), not seen by us directly. Only the
-    # captcha prompt, never a generic phrase a normal page could contain.
-    "geben sie die unten angezeigten zeichen ein",
-    "geben sie die zeichen unten ein",
-    "entrez les caractères que vous voyez ci-dessous",
-    "inserisci i caratteri visualizzati nello spazio sottostante",
-    "introduzca los caracteres que ve a continuación",
+    # The same soft block page on the German, French, Italian and Spanish
+    # stores, copied from Amazon's own pages on 30 Nov 2026
+    # (https://www.amazon.{de,fr,it,es}/errors/validateCaptcha). Whole
+    # sentences only, never a short phrase a normal page could contain.
+    "klicke auf die schaltfläche unten, um mit dem einkauf fortzufahren",
+    "cliquez sur le bouton ci-dessous pour continuer vos achats",
+    "fai clic sul pulsante qui sotto per continuare a fare acquisti",
+    "haz clic en el botón de abajo para seguir comprando",
 )
 MATRIX_SEP = "|"
 # Drive folder (inside DRIVE_FOLDER_ID) holding one small marker file per
