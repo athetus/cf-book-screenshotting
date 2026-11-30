@@ -78,13 +78,13 @@ def test_digest_counts_repeated_captures_of_the_same_row(slack):
     assert "2 screenshots saved" in slack[0]
 
 
-def test_zero_screenshots_after_three_hours_is_flagged(slack):
+def test_zero_screenshots_after_48_hours_is_flagged(slack):
     drive, sheets, _, _ = make_world()
     run(drive, sheets, [make_job()])
     assert ":warning:" in slack[0] and "NO screenshots yet" in slack[0]
 
 
-def test_zero_screenshots_in_first_three_hours_is_not_flagged(slack):
+def test_zero_screenshots_in_first_48_hours_is_not_flagged(slack):
     drive, sheets, _, _ = make_world()
     start = (NOW.astimezone(IST) - timedelta(hours=1)).strftime("%Y-%m-%d %H:%M")
     run(drive, sheets, [make_job(start=start)])
@@ -148,7 +148,7 @@ def test_expected_count_ignores_run_hours_outside_window(slack):
 def test_current_hour_run_is_not_expected_and_zero_saved_warns(slack):
     drive, sheets, _, _ = make_world(n_rows=3)
     now = datetime(2026, 11, 25, 4, 5, tzinfo=UTC)  # 09:35 IST
-    run(drive, sheets, [make_job(start="2026-11-23 20:00")], now=now)
+    run(drive, sheets, [make_job(start="2026-11-22 20:00")], now=now)  # past the 48 h grace
     assert "NO screenshots yet" in slack[0]
 
 
@@ -359,7 +359,10 @@ def test_digest_row_blocked_some_runs_but_found_once(slack):
     run(drive, sheets, [make_job()])
     text = digest_text(slack)
     assert "Blocked at least once: row 9 (4 of 11 runs)." in text
-    assert "page never read" not in text and ":warning:" not in text
+    assert "page never read" not in text
+    # its latest outcome is an error: the digest names it as still failing
+    warn = [ln for ln in text.split("\n") if ln.startswith(":warning:")]
+    assert warn == [":warning: Fake Book: still failing at the latest check: rows 9"]
     assert "Not in the list" not in text
 
 

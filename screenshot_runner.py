@@ -559,11 +559,16 @@ def row_suffix(row):
     """File name of a row's screenshot without its timestamp prefix. Ends with
     a short hash of the URL, so two pages with the same labels never share a
     name, while a duplicate row (same URL and labels) does."""
-    url_key = hashlib.sha1(row["url"].encode("utf-8")).hexdigest()[:6]
     return (
         f"{slugify(row['category'])}_{slugify(row['country'])}_"
-        f"{slugify(row['keyword'])}_{url_key}.png"
+        f"{slugify(row['keyword'])}_{url_key(row['url'])}.png"
     )
+
+
+def url_key(url):
+    """Short hash of a row's URL: names screenshots and keys a row's error
+    streak across result files, so reordering the sheet changes nothing."""
+    return hashlib.sha1((url or "").encode("utf-8")).hexdigest()[:6]
 
 
 def files_since(drive_service, folder_id, since_utc):
@@ -633,11 +638,23 @@ def result_name(sheet_id, hour_key_, start, end, unix_time):
     return f"result_{sheet_id}_{hour_key_}_{start}-{end}_{unix_time}"
 
 
-def write_result(drive_service, markers_id, sheet_id, hour_key_, start, end, outcomes):
+# Drive documents no size limit for a file description; stay well under any
+# plausible one. A full chunk (MAX_CHUNK_ROWS) needs about 3000 characters.
+RESULT_MAX_CHARS = 8000
+
+
+def write_result(drive_service, markers_id, sheet_id, hour_key_, start, end, outcomes, url_keys=None):
     """Record which rows of this chunk were found, not in the list, blocked,
     errored or skipped (row numbers only, compact JSON in the file's
-    description) so the daily digest can report per row."""
+    description) so the daily digest can report per row. url_keys
+    ({"error": [...], "ok": [...]}, url_key hashes of the rows that errored or
+    were blocked, and of the other rows with a result) lets later runs follow
+    one URL's error streak; it is dropped if the text would get too long."""
     data = {k: sorted(outcomes.get(k, [])) for k in RESULT_KEYS}
+    if url_keys is not None:
+        data["url_keys"] = {k: sorted(set(url_keys.get(k, []))) for k in ("error", "ok")}
+        if len(json.dumps(data, separators=(",", ":"))) > RESULT_MAX_CHARS:
+            del data["url_keys"]
     write_marker(drive_service, markers_id, result_name(sheet_id, hour_key_, start, end, int(time.time())),
                  "row outcomes are in this file's description",
                  json.dumps(data, separators=(",", ":")))
@@ -645,7 +662,28 @@ def write_result(drive_service, markers_id, sheet_id, hour_key_, start, end, out
 
 def results_since(drive_service, markers_id, sheet_id, since_utc):
     """Parsed result files of one book created since since_utc, as a list of
-    (hour_key, outcomes). Malformed files are ignored."""
+    (hour_key, outcomes), oldest first. Malformed files are ignored."""
+    return [(r["hour"], r["outcomes"]) for r in read_results(drive_service, markers_id, sheet_id, since_utc)]
+
+
+def _parse_url_keys(data):
+    """(error keys, ok keys) of a result file; empty for old files or a bad value."""
+    keys = data.get("url_keys")
+    if not isinstance(keys, dict):
+        return set(), set()
+    out = []
+    for k in ("error", "ok"):
+        v = keys.get(k, [])
+        out.append({x for x in v if isinstance(x, str)} if isinstance(v, list) else set())
+    return out[0], out[1]
+
+
+def read_results(drive_service, markers_id, sheet_id, since_utc):
+    """Parsed result files of one book created since since_utc, oldest first
+    (by the unix time at the end of the name, then the hour key), as dicts:
+    hour, time, outcomes, error_keys, ok_keys. Malformed files are ignored;
+    files without URL keys (older format) have empty key sets."""
+    since_utc = since_utc.astimezone(timezone.utc)
     prefix = f"result_{sheet_id}_"
     q = (
         f"'{markers_id}' in parents and trashed = false and "
@@ -670,6 +708,10 @@ def results_since(drive_service, markers_id, sheet_id, since_utc):
                 continue
             hour = name[len(prefix):].split("_")[0]
             try:
+                unix_time = int(name.rsplit("_", 1)[-1])
+            except ValueError:
+                unix_time = 0
+            try:
                 data = json.loads(f.get("description") or "")
                 if not hour or not isinstance(data, dict):
                     continue
@@ -681,10 +723,35 @@ def results_since(drive_service, markers_id, sheet_id, since_utc):
                     outcomes[k] = rows
             except ValueError:
                 continue
-            out.append((hour, outcomes))
+            error_keys, ok_keys = _parse_url_keys(data)
+            out.append({"hour": hour, "time": unix_time, "outcomes": outcomes,
+                        "error_keys": error_keys, "ok_keys": ok_keys})
         page_token = res.get("nextPageToken")
         if not page_token:
+            out.sort(key=lambda r: (r["time"], r["hour"]))
             return out
+
+
+# How far back a run looks for a URL's earlier results (covers at least three
+# runs even when run_hours has only one or two hours a day).
+STREAK_LOOKBACK = timedelta(days=4)
+
+
+def streak_alert_keys(current_error_keys, history):
+    """URL keys whose error streak reaches two with this run: the URL errored
+    now and in the latest earlier result that contains it, but not in the one
+    before that (or there is none). history is oldest first; results without
+    the URL (other chunks, older-format files) are skipped. A longer streak
+    stays quiet; a clean result resets it."""
+    out = set()
+    for key in current_error_keys:
+        seen = [r for r in history if key in r["error_keys"] or key in r["ok_keys"]]
+        if not seen or key not in seen[-1]["error_keys"]:
+            continue
+        if len(seen) >= 2 and key in seen[-2]["error_keys"]:
+            continue
+        out.add(key)
+    return out
 
 
 def _row_list(rows):
@@ -731,6 +798,14 @@ def row_digest_lines(title, results, n_rows=0):
         all_blocked = all(len(per_row[n]["blocked"]) == runs for n in never_read)
         how = f"blocked in all {runs} runs" if all_blocked else f"blocked, never read in {runs} runs"
         warnings.append(f":warning: {title}: page never read ({how}): rows {_row_list(never_read)}")
+    latest = {}  # row -> True if its latest outcome was an error or a block
+    for _hour, outcomes in results:  # oldest first
+        for k, rows in outcomes.items():
+            for n in rows:
+                latest[n] = k in ("error", "blocked")
+    still_failing = sorted(n for n, bad in latest.items() if bad and n not in never_read)
+    if still_failing:
+        warnings.append(f":warning: {title}: still failing at the latest check: rows {_row_list(still_failing)}")
     no_result = [n for n in range(1, n_rows + 1) if n not in per_row]
     if no_result:
         warnings.append(f"No result recorded for row{'s' if len(no_result) > 1 else ''} {_row_ranges(no_result)}.")
@@ -741,7 +816,7 @@ def row_digest_lines(title, results, n_rows=0):
 
 DIGEST_TZ = ZoneInfo("Asia/Kolkata")
 DIGEST_HOUR = 9  # first dispatch at or after 09:00 IST posts the digest
-DIGEST_ALERT_AFTER = timedelta(hours=3)
+DIGEST_ALERT_AFTER = timedelta(hours=48)
 DIGEST_MAX_SECONDS = 90  # skip the remaining books once the digest has run this long
 
 
@@ -821,6 +896,57 @@ def post_daily_digest(drive_service, sheets_service, drive_folder_id, jobs, run_
     except Exception as e:
         print(f"::warning::digest marker not written ({public_text(e)}); it may repeat today", flush=True)
     return True
+
+
+STILL_NOT_FOUND_AFTER = timedelta(hours=48)
+
+
+def post_still_not_found(drive_service, sheets_service, drive_folder_id, jobs, now_utc):
+    """One Slack warning ever per book that is inside its window, started at
+    least 48 h ago, has result files saying its keyword was not in the list,
+    and has no screenshot since its start (no found or skipped row in any
+    result, no file in its folder). A Drive marker stillnotfound_<sheet id>
+    keeps it to one message. Returns how many warnings went out. Errors for
+    one book only warn; the caller also keeps dispatch safe from the rest."""
+    sent = 0
+    seen = set()
+    markers_id = None
+    for job in jobs:
+        sheet_id = job["sheet_id"]
+        if sheet_id in seen or not (job["start"] <= now_utc <= job["stop"]):
+            continue
+        if now_utc - job["start"] < STILL_NOT_FOUND_AFTER:
+            continue
+        seen.add(sheet_id)
+        try:
+            if markers_id is None:
+                markers_id = find_or_create_subfolder(drive_service, drive_folder_id, MARKERS_FOLDER)
+            marker = f"stillnotfound_{sheet_id}"
+            if find_file_by_name(drive_service, markers_id, marker):
+                continue
+            start_utc = job["start"].astimezone(timezone.utc)
+            results = results_since(drive_service, markers_id, sheet_id, start_utc)
+            if not any(o.get("not_found") for _, o in results):
+                continue  # nothing says "not in the list" (no runs yet, or only errors)
+            if any(o.get("found") or o.get("skipped") for _, o in results):
+                continue
+            title = get_sheet_title(sheets_service, sheet_id)
+            folder_id = find_subfolder(drive_service, drive_folder_id, title)
+            if folder_id and files_since(drive_service, folder_id, start_utc):
+                continue
+            if not notify_slack(f":warning: {title}: not found on any chart 48 h after its start; "
+                                f"check the sheet's keywords and URLs (Top 100 Free, tf=1)."):
+                continue  # not marked, so the next dispatch tries again
+            sent += 1
+            try:
+                write_marker(drive_service, markers_id, marker, now_utc.isoformat())
+            except Exception as e:
+                print(f"::warning::still-not-found marker for sheet {sheet_id[:8]} not written "
+                      f"({public_text(e)}); it may repeat", flush=True)
+        except Exception as e:
+            print(f"::warning::still-not-found check: sheet {sheet_id[:8]} could not be checked "
+                  f"({public_text(e)})", flush=True)
+    return sent
 
 
 def cmd_dispatch():
@@ -947,6 +1073,11 @@ def cmd_dispatch():
                               run_hours, datetime.now(timezone.utc))
         except Exception as e:
             print(f"::warning::daily digest failed ({public_text(e)})", flush=True)
+        try:
+            post_still_not_found(drive_service, sheets_service, drive_folder_id, jobs,
+                                 datetime.now(timezone.utc))
+        except Exception as e:
+            print(f"::warning::still-not-found check failed ({public_text(e)})", flush=True)
 
         print(f"Active chunks to dispatch: {len(active)}", flush=True)
         if problems:
@@ -1156,7 +1287,7 @@ async def process_row(page, row, drive_service, drive_folder_id, filtered_folder
     if not keyword_in_text(keyword, body_text):
         if not looks_like_ranked_list(body_text):
             # Not a normal bestseller list (changed layout, redirect, error
-            # page): an error, so it alerts and is retried, instead of a
+            # page): an error, so it is retried (and alerts if it repeats), not a
             # quiet "not found".
             raise RowError("page does not look like a bestseller list")
         print("  keyword not found", flush=True)
@@ -1236,18 +1367,6 @@ def summarize(label, start, end, found, not_found, errors, skipped=0, not_found_
     if not_found_rows:
         text += "; not found: " + ", ".join(f"row {n}" for n in list(not_found_rows)[:20])
     return text
-
-
-def should_fail(found, errors, attempted=None):
-    """Fail the job (red run, Slack alert) when nothing worked or more than a
-    few rows errored. A retry in the same hour only redoes rows without a
-    screenshot, so failing is safe."""
-    if not errors:
-        return False
-    if found == 0:
-        return True
-    attempted = attempted if attempted is not None else found + len(errors)
-    return len(errors) > max(2, attempted // 10)
 
 
 def context_kwargs(locale):
@@ -1412,10 +1531,26 @@ async def cmd_run(matrix_entry):
     if recovered:
         summary += f", recovered {recovered} blocked row(s) in a fresh context"
     print(f"Done: {summary}", flush=True)
+    # Rows are keyed by URL across runs, so a reordered sheet keeps each
+    # row's error streak. Deferred rows have no result and no key.
+    row_keys = {i: url_key(row["url"]) for i, row in enumerate(rows, start=start + 1)}
+    failed_rows = sorted(error_rows + blocked_final)
+    error_keys = {row_keys[i] for i in failed_rows}
+    ok_keys = {row_keys[i] for i in found_rows + not_found_rows + skipped_rows} - error_keys
+    alert_keys = set()
+    if error_keys:
+        # Read before this run's result is written: history is earlier runs only.
+        try:
+            history = read_results(drive_service, markers_id, sheet_id,
+                                   datetime.now(timezone.utc) - STREAK_LOOKBACK)
+            alert_keys = streak_alert_keys(error_keys, history)
+        except Exception as e:
+            print(f"::warning::could not read earlier results (no error-streak alert): {public_text(e)}", flush=True)
     try:
         write_result(drive_service, markers_id, sheet_id, hkey, start, end, {
             "found": found_rows, "not_found": not_found_rows, "blocked": blocked_final,
-            "error": error_rows, "skipped": skipped_rows})
+            "error": error_rows, "skipped": skipped_rows},
+            {"error": error_keys, "ok": ok_keys})
     except Exception as e:
         print(f"::warning::could not write result file: {public_text(e)}", flush=True)
     if deferred:
@@ -1424,27 +1559,21 @@ async def cmd_run(matrix_entry):
                      f"the next run this hour continues if the hour is in run_hours).")
     for err in errors[:20]:
         print(f"  - {public_text(err)}", flush=True)
-    # Rows already saved this hour count as successes: on a retry they are
-    # "skipped", not "found".
-    worked = found + skipped
-    is_retry = skipped > 0
-    if errors:
-        if not is_retry:
-            notify_slack(f":warning: Screenshots for {title}: {summary}. First error: {errors[0][:200]}")
-        elif found > 0:
-            notify_slack(f":warning: Screenshots for {title}: {summary}. On this retry recovered {found}, "
-                         f"{len(errors)} still fail. First error: {errors[0][:200]}")
-        # Retry that recovered nothing: the earlier run already alerted; the
-        # summary and ::warning:: below are enough.
-    elif worked == 0 and not_found > 0:
-        notify_slack(f":warning: Screenshots for {title}: {summary}. The book was not found on any page "
-                     f"in this chunk; check the sheet's keywords or Amazon's pages.")
-    if should_fail(worked, errors, worked + not_found + len(errors)):
-        print("::error::" + summary, flush=True)
-        sys.exit(1)
+    # "Keyword not found" is normal (books climb the charts over days): never
+    # an alert. A row error alerts once, when the same URL also errored in its
+    # previous result (two in a row); one message lists every such row. Row
+    # errors never make the run red: red runs (and the workflow alert) are
+    # kept for crashes, timeouts and dispatch problems.
+    if alert_keys:
+        alert_rows = [i for i in failed_rows if row_keys[i] in alert_keys]
+        first = next((e for e in errors if e.startswith(f"row {alert_rows[0]}:")), errors[0] if errors else "")
+        word = "row" if len(alert_rows) == 1 else "rows"
+        notify_slack(f":warning: Screenshots for {title}: {word} {_row_list(alert_rows)} failed twice in a row "
+                     f"(first error: {first[:200]}). Later runs keep retrying; the daily digest lists rows "
+                     f"still failing.")
     if errors or deferred:
-        # No marker: the next trigger this hour retries this chunk, and
-        # skips the rows that already have a screenshot.
+        # No marker and exit 0: the next trigger this hour (the :25 retry)
+        # reruns this chunk and skips the rows that already have a screenshot.
         print("::warning::" + summary, flush=True)
         return
     try:
