@@ -248,15 +248,6 @@ def test_is_allowed_url():
     assert not sr.is_allowed_url("")
 
 
-def test_should_fail_when_nothing_worked_or_many_errors():
-    assert sr.should_fail(0, ["row 1: x"])
-    assert not sr.should_fail(5, ["row 1: x"])
-    assert not sr.should_fail(0, [])
-    assert not sr.should_fail(100, ["e"] * 12, 120)
-    assert sr.should_fail(100, ["e"] * 13, 120)
-    assert sr.should_fail(1, ["e"] * 3, 4)
-
-
 def test_notify_slack_without_webhook_is_noop(monkeypatch):
     monkeypatch.delenv("SLACK_WEBHOOK_URL", raising=False)
     assert sr.notify_slack("hi") is False
@@ -307,8 +298,12 @@ class FakePage:
         from PIL import Image
         import io
 
+        from PIL import ImageDraw
+
         b = io.BytesIO()
-        Image.new("RGB", (40, 30)).save(b, format="PNG")
+        img = Image.new("RGB", (40, 30), "white")
+        ImageDraw.Draw(img).rectangle((5, 5, 20, 25), fill="black")  # not blank
+        img.save(b, format="PNG")
         return b.getvalue()
 
 
@@ -488,21 +483,19 @@ def test_run_with_one_error_leaves_no_marker_and_does_not_fail(monkeypatch):
     assert not sr.chunk_done(drive, "mk", "S", hkey, 0, 5)
 
 
-def test_run_with_many_errors_fails(monkeypatch):
+def test_run_with_many_errors_stays_green_without_marker(monkeypatch):
     rows = [["Fiction", f"https://a/{i}", "US", "Some Book"] for i in range(4)]
     texts = {"https://a/0": "#1 Some Book", "https://a/1": "RAISE", "https://a/2": "RAISE", "https://a/3": "RAISE"}
     drive, entry, hkey = _setup_run(monkeypatch, rows, texts)
-    with pytest.raises(SystemExit):
-        asyncio.run(sr.cmd_run(entry))
+    asyncio.run(sr.cmd_run(entry))  # row errors never fail the run (spec change 30 Nov 2026)
     assert len(_pngs(drive, "main")) == 1
     assert not sr.chunk_done(drive, "mk", "S", hkey, 0, 4)
 
 
-def test_run_fails_when_every_row_errors(monkeypatch):
+def test_run_with_every_row_erroring_stays_green_without_marker(monkeypatch):
     rows = [["Fiction", "https://a/1", "US", "Some Book"]]
     drive, entry, hkey = _setup_run(monkeypatch, rows, {"https://a/1": "RAISE"})
-    with pytest.raises(SystemExit):
-        asyncio.run(sr.cmd_run(entry))
+    asyncio.run(sr.cmd_run(entry))  # row errors never fail the run (spec change 30 Nov 2026)
     assert not sr.chunk_done(drive, "mk", "S", hkey, 0, 1)
 
 
@@ -836,15 +829,6 @@ def _mark_done(drive, *idx):
         drive.files().add("20261102-153500_" + sr.row_suffix(_row(i)), "main")
 
 
-def test_should_fail_counts_already_done_rows_as_successes():
-    # retry: 7 rows already done, one blocked row
-    assert not sr.should_fail(0 + 7, ["row 8: x"], 7 + 0 + 1)
-    # first run, nothing worked: still fails
-    assert sr.should_fail(0, ["row 1: x"], 1)
-    # retry where most remaining rows still error: still fails
-    assert sr.should_fail(1, ["e"] * 20, 21)
-
-
 def test_retry_with_one_blocked_row_does_not_fail_or_alert(monkeypatch, capsys):
     sent = []
     monkeypatch.setattr(sr, "notify_slack", lambda t: sent.append(t))
@@ -859,17 +843,16 @@ def test_retry_with_one_blocked_row_does_not_fail_or_alert(monkeypatch, capsys):
     assert not sr.chunk_done(drive, "mk", "S", hkey, 0, 8)
 
 
-def test_first_run_with_all_rows_erroring_fails_and_alerts(monkeypatch):
+def test_first_run_with_all_rows_erroring_is_silent(monkeypatch):
     sent = []
     monkeypatch.setattr(sr, "notify_slack", lambda t: sent.append(t))
     rows = [["Fiction", "https://a/1", "US", "Some Book"]]
     drive, entry, _ = _setup_run(monkeypatch, rows, {"https://a/1": "RAISE"})
-    with pytest.raises(SystemExit):
-        asyncio.run(sr.cmd_run(entry))
-    assert len(sent) == 1 and "First error" in sent[0] and "recovered" not in sent[0]
+    asyncio.run(sr.cmd_run(entry))  # row errors never fail the run (spec change 30 Nov 2026)
+    assert sent == []  # a first error is silent; two in a row alert (test_quiet_alerts.py)
 
 
-def test_retry_that_recovers_some_rows_alerts_with_recovered_count(monkeypatch):
+def test_retry_that_recovers_some_rows_and_errors_once_is_silent(monkeypatch):
     sent = []
     monkeypatch.setattr(sr, "notify_slack", lambda t: sent.append(t))
     rows = [["Fiction", f"https://a/{i}", "US", "Some Book"] for i in range(5)]
@@ -878,8 +861,7 @@ def test_retry_that_recovers_some_rows_alerts_with_recovered_count(monkeypatch):
     drive, entry, _ = _setup_run(monkeypatch, rows, texts)
     _mark_done(drive, 0, 1)
     asyncio.run(sr.cmd_run(entry))
-    assert len(sent) == 1
-    assert "recovered 2" in sent[0] and "1 still fail" in sent[0] and "First error" in sent[0]
+    assert sent == []
 
 
 def test_retry_not_found_alert_not_sent_when_rows_already_done(monkeypatch):
@@ -892,13 +874,13 @@ def test_retry_not_found_alert_not_sent_when_rows_already_done(monkeypatch):
     assert sent == []
 
 
-def test_first_run_with_only_not_found_rows_still_alerts(monkeypatch):
+def test_first_run_with_only_not_found_rows_is_silent(monkeypatch):
     sent = []
     monkeypatch.setattr(sr, "notify_slack", lambda t: sent.append(t))
     rows = [["Drama", "https://a/2", "UK", "Some Book"]]
     drive, entry, _ = _setup_run(monkeypatch, rows, {"https://a/2": "#1 Other #2 More"})
     asyncio.run(sr.cmd_run(entry))
-    assert len(sent) == 1 and "not found on any page" in sent[0]
+    assert sent == []  # not found is normal: books take time to climb the charts
 
 
 # ---------- one browser context per locale ----------
@@ -994,8 +976,7 @@ def test_run_closes_every_context_even_when_rows_fail(monkeypatch):
     texts[urls[2]] = "RAISE"
     texts[urls[3]] = "RAISE"
     drive, entry, browser = _locale_run(monkeypatch, urls, texts)
-    with pytest.raises(SystemExit):
-        asyncio.run(sr.cmd_run(entry))
+    asyncio.run(sr.cmd_run(entry))  # row errors never fail the run (spec change 30 Nov 2026)
     assert len(browser.made) == 3
     assert all(c.closed for _, c in browser.made)
     # a failed row gets a fresh page in the same context, not a new context
@@ -1156,8 +1137,7 @@ def test_blocked_row_recovered_on_first_fresh_attempt_uses_new_context(monkeypat
 def test_blocked_on_all_attempts_is_error_as_before_and_no_marker(monkeypatch, capsys):
     rows_map = [{CA_URL: BLOCKED}]
     drive, entry, hkey, browser = _setup_blocked(monkeypatch, CA_URL, rows_map)
-    with pytest.raises(SystemExit):  # one row, one error: found == 0
-        asyncio.run(sr.cmd_run(entry))
+    asyncio.run(sr.cmd_run(entry))  # row errors never fail the run (spec change 30 Nov 2026)
     out = capsys.readouterr().out
     assert "\n  - row 1: blocked/throttled by the site\n" in out
     assert "recovered" not in out
@@ -1202,8 +1182,7 @@ def _scripted_rows(monkeypatch, outcomes):
 def test_non_blocked_load_error_in_fresh_context_is_not_retried(monkeypatch, capsys):
     drive, entry, hkey, browser = _setup_blocked(monkeypatch, CA_URL, [{CA_URL: BLOCKED}])
     calls = _scripted_rows(monkeypatch, [sr.BlockedError("blocked"), RuntimeError("load failed"), True])
-    with pytest.raises(SystemExit):
-        asyncio.run(sr.cmd_run(entry))
+    asyncio.run(sr.cmd_run(entry))  # row errors never fail the run (spec change 30 Nov 2026)
     assert len(browser.contexts) == 2  # cached one + a single fresh attempt
     assert len(calls) == 2
     assert all(c.closed for c in browser.contexts[1:])
@@ -1215,8 +1194,7 @@ def test_non_blocked_load_error_in_fresh_context_is_not_retried(monkeypatch, cap
 def test_upload_error_in_fresh_context_is_not_retried(monkeypatch, capsys):
     drive, entry, hkey, browser = _setup_blocked(monkeypatch, CA_URL, [{CA_URL: BLOCKED}])
     calls = _scripted_rows(monkeypatch, [sr.BlockedError("blocked"), OSError("upload failed"), True])
-    with pytest.raises(SystemExit):
-        asyncio.run(sr.cmd_run(entry))
+    asyncio.run(sr.cmd_run(entry))  # row errors never fail the run (spec change 30 Nov 2026)
     assert len(calls) == 2  # no second fresh attempt, so no duplicate upload
     assert len(browser.contexts) == 2
     assert "\n  - row 1: upload failed\n" in capsys.readouterr().out
@@ -1270,8 +1248,7 @@ def test_blocked_retries_skipped_when_budget_spent(monkeypatch, capsys):
             clock["t"] += sr.RUN_BUDGET_S + 1  # the first load used up the budget
 
     monkeypatch.setattr(sr, "process_row_limited", slow)
-    with pytest.raises(SystemExit):
-        asyncio.run(sr.cmd_run(entry))
+    asyncio.run(sr.cmd_run(entry))  # row errors never fail the run (spec change 30 Nov 2026)
     assert len(browser.contexts) == 1
     assert "\n  - row 1: blocked/throttled by the site\n" in capsys.readouterr().out
 
@@ -1279,8 +1256,7 @@ def test_blocked_retries_skipped_when_budget_spent(monkeypatch, capsys):
 def test_non_blocked_error_is_not_retried_in_fresh_context(monkeypatch):
     drive, entry, hkey, browser = _setup_blocked(
         monkeypatch, CA_URL, [{CA_URL: "RAISE"}, {CA_URL: "#2 Some Book"}])
-    with pytest.raises(SystemExit):
-        asyncio.run(sr.cmd_run(entry))
+    asyncio.run(sr.cmd_run(entry))  # row errors never fail the run (spec change 30 Nov 2026)
     assert len(browser.contexts) == 1
     assert _pngs(drive, "main") == []
 
@@ -1320,17 +1296,20 @@ def test_run_writes_one_result_file_with_row_lists(monkeypatch):
     assert len(res) == 1
     name, data = res[0]
     assert name == f"result_S_{hkey}_0-5_1234567890"
-    assert data == {"found": [1], "not_found": [2], "blocked": [5], "error": [3], "skipped": [4]}
+    k = sr.url_key
+    assert data == {"found": [1], "not_found": [2], "blocked": [5], "error": [3], "skipped": [4],
+                    "url_keys": {"error": sorted([k("https://a/3"), k("https://a/5")]),
+                                 "ok": sorted([k("https://a/1"), k("https://a/2"), k("https://a/4")])}}
 
 
-def test_result_file_is_written_when_the_run_fails(monkeypatch):
+def test_result_file_is_written_when_every_row_errors(monkeypatch):
     monkeypatch.setattr(sr, "notify_slack", lambda t: None)
     drive, entry, _ = _setup_run(monkeypatch, [["Fiction", "https://a/1", "US", "Some Book"]],
                                  {"https://a/1": "RAISE"})
-    with pytest.raises(SystemExit):
-        asyncio.run(sr.cmd_run(entry))
+    asyncio.run(sr.cmd_run(entry))  # row errors never fail the run (spec change 30 Nov 2026)
     assert [d for _, d in _results(drive)] == [
-        {"found": [], "not_found": [], "blocked": [], "error": [1], "skipped": []}]
+        {"found": [], "not_found": [], "blocked": [], "error": [1], "skipped": [],
+         "url_keys": {"error": [sr.url_key("https://a/1")], "ok": []}}]
 
 
 def test_result_file_is_written_before_the_done_marker_decision(monkeypatch):
@@ -1360,14 +1339,14 @@ def test_result_write_failure_only_warns_and_changes_nothing(monkeypatch, capsys
     assert sr.chunk_done(drive, "mk", "S", hkey, 0, 1)  # done-marker logic untouched
 
 
-def test_result_write_failure_does_not_turn_a_failing_run_into_another_error(monkeypatch):
+def test_result_write_failure_with_row_errors_makes_the_run_red(monkeypatch, capsys):
     monkeypatch.setattr(sr, "notify_slack", lambda t: None)
     drive, entry, _ = _setup_run(monkeypatch, [["Fiction", "https://a/1", "US", "Some Book"]],
                                  {"https://a/1": "RAISE"})
     monkeypatch.setattr(sr, "write_marker", lambda *a, **k: (_ for _ in ()).throw(RuntimeError("x")))
-    with pytest.raises(SystemExit) as e:
+    with pytest.raises(RuntimeError, match="result file could not be written"):
         asyncio.run(sr.cmd_run(entry))
-    assert e.value.code == 1
+    assert "::warning::could not write result file" in capsys.readouterr().out
 
 
 def test_result_file_blocked_list_is_the_final_one_after_the_fresh_context_pass(monkeypatch):
@@ -1397,4 +1376,5 @@ def test_result_file_blocked_list_is_the_final_one_after_the_fresh_context_pass(
     monkeypatch.setattr(sr, "BLOCKED_RETRY_WAIT_S", 0)
     asyncio.run(sr.cmd_run(entry))
     assert [d for _, d in _results(drive)] == [
-        {"found": [1], "not_found": [], "blocked": [2], "error": [], "skipped": []}]
+        {"found": [1], "not_found": [], "blocked": [2], "error": [], "skipped": [],
+         "url_keys": {"error": [sr.url_key("https://a/2")], "ok": [sr.url_key("https://a/1")]}}]
