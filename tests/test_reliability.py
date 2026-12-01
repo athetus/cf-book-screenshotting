@@ -891,9 +891,12 @@ def test_first_run_with_only_not_found_rows_is_silent(monkeypatch):
     ("www.amazon.com.au", "en-AU"),
     ("www.amazon.in", "en-IN"),
     ("www.amazon.sg", "en-SG"),
+    ("www.amazon.de", "en-DE"),
+    ("www.amazon.fr", "en-FR"),
+    ("www.amazon.nl", "en-NL"),
+    ("www.amazon.it", "en-IT"),
+    ("www.amazon.es", "en-ES"),
     ("www.amazon.com", None),
-    ("www.amazon.de", None),
-    ("www.amazon.fr", None),
     ("www.amazon.co.jp", None),
     ("WWW.AMAZON.CA", "en-CA"),
     ("", None),
@@ -944,11 +947,11 @@ def _locale_run(monkeypatch, urls, texts):
 
 
 def test_run_uses_one_context_per_locale(monkeypatch):
-    urls = ["https://www.amazon.ca/1", "https://www.amazon.com/2", "https://www.amazon.ca/3", "https://www.amazon.de/4"]
+    urls = ["https://www.amazon.ca/1", "https://www.amazon.com/2", "https://www.amazon.ca/3", "https://www.amazon.co.jp/4"]
     drive, entry, browser = _locale_run(monkeypatch, urls, {u: "#1 Some Book" for u in urls})
     asyncio.run(sr.cmd_run(entry))
     kws = [kw for kw, _ in browser.made]
-    assert len(kws) == 2  # ca once (rows 1 and 3 share it); com and de share the default
+    assert len(kws) == 2  # ca once (rows 1 and 3 share it); com and co.jp share the default
     ca = [kw for kw in kws if kw.get("locale") == "en-CA"]
     other = [kw for kw in kws if "locale" not in kw]
     assert len(ca) == 1 and len(other) == 1
@@ -1007,18 +1010,19 @@ def test_run_closes_contexts_when_the_run_itself_crashes(monkeypatch):
 
 
 def test_unmapped_hosts_get_main_context_kwargs(monkeypatch):
-    urls = ["https://www.amazon.com/1", "https://www.amazon.de/2", "https://www.amazon.fr/3", "https://www.amazon.co.jp/4"]
+    urls = ["https://www.amazon.com/1", "https://www.amazon.co.jp/2", "https://www.amazon.com.br/3"]
     drive, entry, browser = _locale_run(monkeypatch, urls, {u: "#1 Some Book" for u in urls})
     asyncio.run(sr.cmd_run(entry))
     assert [kw for kw, _ in browser.made] == [{"viewport": sr.VIEWPORT}]
 
 
 def test_mapped_hosts_get_locale_and_header(monkeypatch):
-    hosts = {"ca": "en-CA", "co.uk": "en-GB", "com.au": "en-AU", "in": "en-IN", "sg": "en-SG"}
+    hosts = {"ca": "en-CA", "co.uk": "en-GB", "com.au": "en-AU", "in": "en-IN", "sg": "en-SG",
+             "de": "en-DE", "fr": "en-FR", "nl": "en-NL", "it": "en-IT", "es": "en-ES"}
     urls = [f"https://www.amazon.{h}/1" for h in hosts]
     drive, entry, browser = _locale_run(monkeypatch, urls, {u: "#1 Some Book" for u in urls})
     asyncio.run(sr.cmd_run(entry))
-    assert len(browser.made) == 5
+    assert len(browser.made) == 10
     for kw, _ in browser.made:
         assert kw["viewport"] == sr.VIEWPORT
         assert kw["extra_http_headers"] == {"Accept-Language": "en-US,en;q=0.9"}
