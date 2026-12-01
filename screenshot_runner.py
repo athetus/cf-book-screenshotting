@@ -1395,7 +1395,8 @@ class BlockedError(RowError):
 # below to continue shopping" page to a default browser on these hosts; a
 # context whose locale matches the host plus an English Accept-Language header
 # loads the real page. Other hosts get a plain viewport-only context.
-HOST_LOCALES = {"ca": "en-CA", "co.uk": "en-GB", "com.au": "en-AU", "in": "en-IN", "sg": "en-SG"}
+HOST_LOCALES = {"ca": "en-CA", "co.uk": "en-GB", "com.au": "en-AU", "in": "en-IN", "sg": "en-SG",
+                 "de": "en-DE", "fr": "en-FR", "nl": "en-NL", "it": "en-IT", "es": "en-ES"}
 ACCEPT_LANGUAGE = {"Accept-Language": "en-US,en;q=0.9"}
 
 
