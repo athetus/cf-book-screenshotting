@@ -203,6 +203,69 @@ def test_two_rows_reaching_two_errors_send_one_message(monkeypatch, sent, clock)
     assert len(sent) == 1 and "rows 1, 2" in sent[0]
 
 
+def test_expected_market_streak_alert_gets_a_quiet_note(monkeypatch, sent, clock):
+    """A German row (en-DE, the one documented accepted-residual-blocking market)
+    reaching a two-in-a-row streak gets the quiet note, not a bare warning."""
+    monkeypatch.setattr(sr, "BLOCKED_RETRY_WAIT_S", 0)
+    texts = {"https://a.de/1": BLOCKED}
+    drive, entry, _ = _setup_run(monkeypatch, _rows(*texts), texts)
+    asyncio.run(sr.cmd_run(entry))
+    asyncio.run(sr.cmd_run(entry))
+    assert len(sent) == 1
+    assert "twice in a row" in sent[0] and "row 1" in sent[0]
+    assert "documented, accepted residual blocking" in sent[0]
+
+
+def test_non_expected_market_streak_alert_has_no_note(monkeypatch, sent, clock):
+    """The same streak on a row that is not in EXPECTED_BLOCK_LOCALES stays a
+    plain alert: nothing here should be silently softened."""
+    monkeypatch.setattr(sr, "BLOCKED_RETRY_WAIT_S", 0)
+    texts = {"https://a/1": BLOCKED}
+    drive, entry, _ = _setup_run(monkeypatch, _rows(*texts), texts)
+    asyncio.run(sr.cmd_run(entry))
+    asyncio.run(sr.cmd_run(entry))
+    assert len(sent) == 1
+    assert "twice in a row" in sent[0]
+    assert "documented, accepted residual blocking" not in sent[0]
+
+
+def test_mixed_rows_keep_the_plain_warning(monkeypatch, sent, clock):
+    """One expected-market row and one other row reaching a streak together:
+    the other row is the one worth looking at, so no row gets the quiet note."""
+    monkeypatch.setattr(sr, "BLOCKED_RETRY_WAIT_S", 0)
+    texts = {"https://a.de/1": BLOCKED, "https://a/2": "RAISE"}
+    drive, entry, _ = _setup_run(monkeypatch, _rows(*texts), texts)
+    asyncio.run(sr.cmd_run(entry))
+    asyncio.run(sr.cmd_run(entry))
+    assert len(sent) == 1 and "rows 1, 2" in sent[0]
+    assert "documented, accepted residual blocking" not in sent[0]
+
+
+def test_two_expected_market_rows_keep_the_plain_warning(monkeypatch, sent, clock):
+    """Two German rows blocked together is a wider outage than the documented
+    one-row-a-day baseline, so it must not be waved through either."""
+    monkeypatch.setattr(sr, "BLOCKED_RETRY_WAIT_S", 0)
+    texts = {"https://a.de/1": BLOCKED, "https://b.de/2": BLOCKED}
+    drive, entry, _ = _setup_run(monkeypatch, _rows(*texts), texts)
+    asyncio.run(sr.cmd_run(entry))
+    asyncio.run(sr.cmd_run(entry))
+    assert len(sent) == 1 and "rows 1, 2" in sent[0]
+    assert "documented, accepted residual blocking" not in sent[0]
+
+
+def test_expected_market_row_error_that_is_not_a_block_keeps_the_plain_warning(monkeypatch, sent, clock):
+    """A German row failing for a reason other than Amazon's block page (here,
+    a nav timeout) is not the documented pattern, even though the market
+    matches: the quiet note must require an actual block, not just a locale."""
+    monkeypatch.setattr(sr, "BLOCKED_RETRY_WAIT_S", 0)
+    texts = {"https://a.de/1": "RAISE"}
+    drive, entry, _ = _setup_run(monkeypatch, _rows(*texts), texts)
+    asyncio.run(sr.cmd_run(entry))
+    asyncio.run(sr.cmd_run(entry))
+    assert len(sent) == 1 and "row 1" in sent[0]
+    assert "documented, accepted residual blocking" not in sent[0]
+
+
 def test_streak_is_keyed_by_url_and_survives_row_reorder(monkeypatch, sent, clock):
     texts = {"https://a/1": "#1 Some Book", "https://a/2": "RAISE"}
     drive, entry, _ = _setup_run(monkeypatch, _rows("https://a/1", "https://a/2"), texts)
