@@ -925,32 +925,95 @@ def found_marker_name(sheet_id, start):
     return f"found_{sheet_id}_{window_start_key(start)}"
 
 
-def _ranked_since_start(drive_service, markers_id, folder_id, job):
-    """True if the book has had any screenshot since its window started: a
-    found marker, a file in its folder, or a found or skipped row in a result.
-    The peak is what matters, so a book that ranked and then dropped off is
-    not flagged again. Read only. On a Drive error it warns and returns False
+def _ranked_since(drive_service, markers_id, folder_id, sheet_id, since_utc, found_marker=None):
+    """True if the book has had any screenshot since since_utc: the given
+    found marker (if any), a file in its folder, or a found or skipped row
+    in a result. Read only. On a Drive error it warns and returns False
     (flag), since missing a never-found book costs more than one extra line."""
-    sheet_id = job["sheet_id"]
     try:
-        if find_file_by_name(drive_service, markers_id, found_marker_name(sheet_id, job["start"])):
+        if found_marker and find_file_by_name(drive_service, markers_id, found_marker):
             return True
-        start_utc = job["start"].astimezone(timezone.utc)
-        if folder_id and files_since(drive_service, folder_id, start_utc):
+        if folder_id and files_since(drive_service, folder_id, since_utc):
             return True
-        results = results_since(drive_service, markers_id, sheet_id, start_utc)
+        results = results_since(drive_service, markers_id, sheet_id, since_utc)
         return any(o.get("found") or o.get("skipped") for _, o in results)
     except Exception as e:
-        print(f"::warning::digest: sheet {sheet_id[:8]} history since start could not be read "
+        print(f"::warning::digest: sheet {sheet_id[:8]} history since {since_utc} could not be read "
               f"({public_text(e)})", flush=True)
         return False
 
 
+def _ranked_since_start(drive_service, markers_id, folder_id, job):
+    """True if the book has had any screenshot since its window started.
+    The peak is what matters, so a book that ranked and then dropped off is
+    not flagged again by the "never ranked" warning - see _digest_book_line
+    for the separate, quieter check for one that goes silent after that."""
+    sheet_id = job["sheet_id"]
+    start_utc = job["start"].astimezone(timezone.utc)
+    return _ranked_since(drive_service, markers_id, folder_id, sheet_id, start_utc,
+                         found_marker_name(sheet_id, job["start"]))
+
+
+def _digest_book_line(drive_service, sheets_service, drive_folder_id, markers_id, job, run_hours,
+                      now_utc, since):
+    """One book's digest content: (notable, line, warnings, minimal). `line`
+    and `warnings` are the full detail, exactly as before this book had a
+    quiet-day option; `minimal` is the one-line, no-detail form shown
+    instead when `notable` is false. notable is true for a warning, "no
+    screenshots yet", or an operational problem (sheet/Drive unreadable,
+    time limit) - the cases where a look might be worth it; a book that is
+    just ticking along (found rows, ordinary not-yet-ranked rows, a block
+    that already recovered) is not notable, even though `line` still has
+    the real detail, so callers that want it (tests, mainly) still can."""
+    tag = job["sheet_id"][:8]
+    try:
+        title = get_sheet_title(sheets_service, job["sheet_id"])
+        n_rows = len(load_rows(sheets_service, job["sheet_id"]))
+    except Exception as e:
+        print(f"::warning::digest: sheet {tag} could not be read ({public_text(e)})", flush=True)
+        return True, f"sheet {tag}: could not check", [], None
+    try:
+        # find only: a book never dispatched has no folder yet, and the digest must not create one
+        folder_id = find_subfolder(drive_service, drive_folder_id, title)
+        saved = len(files_since(drive_service, folder_id, since)) if folder_id else 0
+    except Exception as e:
+        print(f"::warning::digest: sheet {tag} could not be checked ({public_text(e)})", flush=True)
+        return True, f"{title}: could not check", [], None
+    detail, warnings = "", []
+    try:
+        results = results_since(drive_service, markers_id, job["sheet_id"], since)
+        if results:
+            detail, warnings = row_digest_lines(title, results, n_rows)
+    except Exception as e:
+        print(f"::warning::digest: sheet {tag} row results could not be read ({public_text(e)})", flush=True)
+    line = f"{title}: {saved} screenshots saved in the last 24 h" + (detail or "")
+    zero_expected = n_rows > 0 and saved == 0 and expected_runs(job, run_hours, now_utc) > 0
+    ever_ranked = zero_expected and _ranked_since_start(drive_service, markers_id, folder_id, job)
+    if zero_expected and now_utc - job["start"] > DIGEST_ALERT_AFTER and not ever_ranked:
+        line = f":warning: {line} - NO screenshots yet"
+    notable = bool(warnings) or line.startswith(":warning:")
+    if not notable and zero_expected and ever_ranked:
+        # Ranked before, now quiet: not an alert (a book dropping off the
+        # charts after ranking needs none - decision 0003) but still worth
+        # seeing rather than hidden behind an "all okay" day once it has
+        # gone a full 48 h without ranking at all (owner, 2026-12-04:
+        # Control 2's windows run tight to the real promo, no slack, so
+        # this can't linger as noise once the window itself closes).
+        quiet_since = now_utc - DIGEST_ALERT_AFTER
+        if not _ranked_since(drive_service, markers_id, folder_id, job["sheet_id"], quiet_since):
+            notable = True
+    minimal = f"*{title}*: all okay, {saved} screenshots saved in the last 24 h."
+    return notable, line, warnings, minimal
+
+
 def post_daily_digest(drive_service, sheets_service, drive_folder_id, jobs, run_hours, now_utc,
                       max_seconds=DIGEST_MAX_SECONDS, clock=time.monotonic):
-    """Post one Slack message per IST day listing, for each book whose window
-    is open, the screenshots saved in the last 24 h and, from the per-chunk
-    result files, which rows were not in the list or were blocked.
+    """Post one Slack message per IST day, but only when at least one open
+    book has something worth a look (see _digest_book_line); an all-okay
+    book gets one bold line instead of its full detail, and a day where
+    every open book is all-okay posts nothing at all (owner decision,
+    2026-12-04: no action means no interruption - see decision 0004 in the
+    private notes repo).
     Returns True if a message went out. Raises on Drive/Sheets errors; the
     caller decides that a digest failure never stops dispatch."""
     now_ist = now_utc.astimezone(DIGEST_TZ)
@@ -971,40 +1034,23 @@ def post_daily_digest(drive_service, sheets_service, drive_folder_id, jobs, run_
     since = now_utc - timedelta(hours=24)
     started = clock()
     lines = []
+    any_notable = False
     for job in open_jobs:
         tag = job["sheet_id"][:8]
         if clock() - started > max_seconds:
             lines.append(f"sheet {tag}: skipped (digest time limit)")
+            any_notable = True
             continue
-        try:
-            title = get_sheet_title(sheets_service, job["sheet_id"])
-            n_rows = len(load_rows(sheets_service, job["sheet_id"]))
-        except Exception as e:
-            print(f"::warning::digest: sheet {tag} could not be read ({public_text(e)})", flush=True)
-            lines.append(f"sheet {tag}: could not check")
-            continue
-        try:
-            # find only: a book never dispatched has no folder yet, and the digest must not create one
-            folder_id = find_subfolder(drive_service, drive_folder_id, title)
-            saved = len(files_since(drive_service, folder_id, since)) if folder_id else 0
-        except Exception as e:
-            print(f"::warning::digest: sheet {tag} could not be checked ({public_text(e)})", flush=True)
-            lines.append(f"{title}: could not check")
-            continue
-        detail, warnings = "", []
-        try:
-            results = results_since(drive_service, markers_id, job["sheet_id"], since)
-            if results:
-                detail, warnings = row_digest_lines(title, results, n_rows)
-        except Exception as e:
-            print(f"::warning::digest: sheet {tag} row results could not be read ({public_text(e)})", flush=True)
-        line = f"{title}: {saved} screenshots saved in the last 24 h" + (detail or "")
-        if (n_rows > 0 and saved == 0 and expected_runs(job, run_hours, now_utc) > 0
-                and now_utc - job["start"] > DIGEST_ALERT_AFTER
-                and not _ranked_since_start(drive_service, markers_id, folder_id, job)):
-            line = f":warning: {line} - NO screenshots yet"
-        lines.append(line)
-        lines.extend(warnings)
+        notable, line, warnings, minimal = _digest_book_line(
+            drive_service, sheets_service, drive_folder_id, markers_id, job, run_hours, now_utc, since)
+        if notable:
+            any_notable = True
+            lines.append(line)
+            lines.extend(warnings)
+        else:
+            lines.append(minimal)
+    if not any_notable:
+        return False  # nothing worth a look: no Slack message, no marker
     if not notify_slack("Daily screenshot digest\n" + "\n".join(lines)):
         return False  # not marked, so the next trigger tries again
     try:

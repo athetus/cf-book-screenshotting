@@ -12,7 +12,7 @@ import pytest
 import screenshot_runner as sr
 from fakes import FakeDrive, FakeSheets
 from test_reliability import _setup_run, _pngs, BLOCKED
-from test_digest import (FOLDER, NOW, SHEET, IST, make_job, make_world, add_result, add_shots)
+from test_digest import (FOLDER, NOW, SHEET, IST, make_job, make_world, add_result, add_shots, book_line)
 
 UTC = timezone.utc
 
@@ -377,10 +377,10 @@ def test_digest_still_failing_not_repeated_for_never_read_rows(slack):
 
 
 def test_digest_no_screenshot_warning_waits_48_hours(slack):
-    drive, sheets, _, _ = make_world()
+    drive, sheets, _, markers = make_world()
     start = (NOW.astimezone(IST) - timedelta(hours=47)).strftime("%Y-%m-%d %H:%M")
-    sr.post_daily_digest(drive, sheets, FOLDER, [make_job(start=start)], [9, 19], NOW)
-    assert "NO screenshots" not in slack[0]
+    _, line, _, _ = book_line(drive, sheets, markers, make_job(start=start))
+    assert "NO screenshots" not in line
 
 
 def test_digest_no_screenshot_warning_after_48_hours(slack):

@@ -11,7 +11,7 @@ from PIL import Image, ImageDraw
 import screenshot_runner as sr
 from fakes import FakeDrive
 from test_reliability import FakePage, ROW, _setup_run, _pngs
-from test_digest import FOLDER, NOW, SHEET, IST, make_job, make_world, add_result, add_shots
+from test_digest import FOLDER, NOW, SHEET, IST, make_job, make_world, add_result, add_shots, book_line
 
 UTC = timezone.utc
 
@@ -378,11 +378,55 @@ def _digest(drive, sheets, jobs, now=NOW):
     return sr.post_daily_digest(drive, sheets, FOLDER, jobs, [9, 19], now)
 
 
-def test_digest_does_not_flag_a_book_that_ranked_earlier_in_its_window(sent):
-    drive, sheets, book, _ = make_world()
+def test_digest_does_not_warn_a_book_that_ranked_earlier_in_its_window(sent):
+    """Ranked before, now quiet for over 48 h: this is notable (owner,
+    2026-12-04 - see _digest_book_line), since a book that stops producing
+    entirely is worth a look, but it never gets the alarm-style "NO
+    screenshots yet" wording - that stays reserved for a book that has
+    never ranked at all."""
+    drive, sheets, book, markers = make_world()
     add_shots(drive, book, 2, age_h=60)  # ranked on day 2, nothing in the last 24 h
+    notable, line, _, _ = book_line(drive, sheets, markers, make_job(start=_start_ago(96)))
+    assert notable is True
+    assert "0 screenshots saved" in line and "NO screenshots" not in line
+
+
+def test_digest_does_not_flag_a_book_quiet_for_under_48_hours_after_ranking(sent):
+    """A book that ranked only recently (under 48 h ago) and has simply had
+    one quiet day since is the ordinary ebb decision 0003 wanted silent -
+    not the same as a book that has gone fully quiet for 48 h+."""
+    drive, sheets, book, markers = make_world()
+    add_shots(drive, book, 2, age_h=30)  # ranked 30 h ago: under the 48 h bar
+    notable, line, _, _ = book_line(drive, sheets, markers, make_job(start=_start_ago(96)))
+    assert notable is False
+    assert "0 screenshots saved" in line and "NO screenshots" not in line
+
+
+def test_digest_end_to_end_posts_the_full_line_for_a_silent_book(sent):
+    """Through post_daily_digest itself, not just _digest_book_line: a book
+    quiet for 48 h+ after ranking actually sends, with its full line (not
+    the minimal "all okay" form), even though it has no warnings and is
+    the only book that day."""
+    drive, sheets, book, markers = make_world()
+    add_shots(drive, book, 2, age_h=60)
     _digest(drive, sheets, [make_job(start=_start_ago(96))])
+    assert len(sent) == 1
     assert "0 screenshots saved" in sent[0] and "NO screenshots" not in sent[0]
+    assert "all okay" not in sent[0]
+
+
+def test_digest_silence_boundary_is_48_hours(sent):
+    """Just under 48 h since the last rank stays quiet; just over it
+    becomes notable - the boundary is exactly DIGEST_ALERT_AFTER."""
+    drive, sheets, book, markers = make_world()
+    add_shots(drive, book, 2, age_h=47.9)
+    notable, _, _, _ = book_line(drive, sheets, markers, make_job(start=_start_ago(96)))
+    assert notable is False
+
+    drive2, sheets2, book2, markers2 = make_world()
+    add_shots(drive2, book2, 2, age_h=48.1)
+    notable2, _, _, _ = book_line(drive2, sheets2, markers2, make_job(start=_start_ago(96)))
+    assert notable2 is True
 
 
 def test_digest_flags_a_book_never_found_since_its_start(sent):
@@ -393,22 +437,22 @@ def test_digest_flags_a_book_never_found_since_its_start(sent):
 
 
 def test_digest_reads_the_window_start_in_utc(sent):
-    drive, sheets, book, _ = make_world()
+    drive, sheets, book, markers = make_world()
     add_shots(drive, book, 1, age_h=93)  # 3 h after an IST start 96 h ago
-    _digest(drive, sheets, [make_job(start=_start_ago(96))])
-    assert "NO screenshots" not in sent[0]
+    _, line, _, _ = book_line(drive, sheets, markers, make_job(start=_start_ago(96)))
+    assert "NO screenshots" not in line
 
 
 def test_digest_found_marker_or_found_result_counts_as_ranked(sent):
     drive, sheets, _, markers = make_world()
     job = make_job(start=_start_ago(96))
     drive.files().add(sr.found_marker_name(SHEET, job["start"]), markers, "text/plain")
-    _digest(drive, sheets, [job])
-    assert "NO screenshots" not in sent[0]
+    _, line, _, _ = book_line(drive, sheets, markers, job)
+    assert "NO screenshots" not in line
     drive, sheets, _, markers = make_world()
     add_result(drive, markers, 0, {"found": [1]}, age_h=70)  # screenshot later moved away
-    _digest(drive, sheets, [make_job(start=_start_ago(96))])
-    assert "NO screenshots" not in sent[1]
+    _, line, _, _ = book_line(drive, sheets, markers, make_job(start=_start_ago(96)))
+    assert "NO screenshots" not in line
 
 
 def test_digest_since_start_check_failure_still_posts_and_flags(sent, monkeypatch, capsys):
