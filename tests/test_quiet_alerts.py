@@ -12,7 +12,7 @@ import pytest
 import screenshot_runner as sr
 from fakes import FakeDrive, FakeSheets
 from test_reliability import _setup_run, _pngs, BLOCKED
-from test_digest import (FOLDER, NOW, SHEET, IST, make_job, make_world, add_result, add_shots)
+from test_digest import (FOLDER, NOW, SHEET, IST, make_job, make_world, add_result, add_shots, book_line)
 
 UTC = timezone.utc
 
@@ -203,6 +203,87 @@ def test_two_rows_reaching_two_errors_send_one_message(monkeypatch, sent, clock)
     assert len(sent) == 1 and "rows 1, 2" in sent[0]
 
 
+def test_expected_market_streak_alert_is_suppressed(monkeypatch, sent, clock, capsys):
+    """A German row (en-DE, the one documented accepted-residual-blocking
+    market) reaching a two-in-a-row streak sends no Slack ping at all - the
+    owner only wants a ping when an action follows - but it is logged."""
+    monkeypatch.setattr(sr, "BLOCKED_RETRY_WAIT_S", 0)
+    texts = {"https://a.de/1": BLOCKED}
+    drive, entry, _ = _setup_run(monkeypatch, _rows(*texts), texts)
+    asyncio.run(sr.cmd_run(entry))
+    asyncio.run(sr.cmd_run(entry))
+    assert sent == []
+    assert "streak alert for row 1 suppressed" in capsys.readouterr().out
+
+
+def test_non_expected_market_streak_alert_still_sends(monkeypatch, sent, clock):
+    """The same streak on a row that is not in EXPECTED_BLOCK_LOCALES still
+    alerts: nothing here should be silently softened."""
+    monkeypatch.setattr(sr, "BLOCKED_RETRY_WAIT_S", 0)
+    texts = {"https://a/1": BLOCKED}
+    drive, entry, _ = _setup_run(monkeypatch, _rows(*texts), texts)
+    asyncio.run(sr.cmd_run(entry))
+    asyncio.run(sr.cmd_run(entry))
+    assert len(sent) == 1 and "twice in a row" in sent[0]
+
+
+def test_mixed_rows_still_alert(monkeypatch, sent, clock):
+    """One expected-market row and one other row reaching a streak together:
+    the other row is the one worth looking at, so this still alerts."""
+    monkeypatch.setattr(sr, "BLOCKED_RETRY_WAIT_S", 0)
+    texts = {"https://a.de/1": BLOCKED, "https://a/2": "RAISE"}
+    drive, entry, _ = _setup_run(monkeypatch, _rows(*texts), texts)
+    asyncio.run(sr.cmd_run(entry))
+    asyncio.run(sr.cmd_run(entry))
+    assert len(sent) == 1 and "rows 1, 2" in sent[0]
+
+
+def test_two_expected_market_rows_still_alert(monkeypatch, sent, clock):
+    """Two German rows blocked together is a wider outage than the documented
+    one-row-a-day baseline, so it must not be suppressed either."""
+    monkeypatch.setattr(sr, "BLOCKED_RETRY_WAIT_S", 0)
+    texts = {"https://a.de/1": BLOCKED, "https://b.de/2": BLOCKED}
+    drive, entry, _ = _setup_run(monkeypatch, _rows(*texts), texts)
+    asyncio.run(sr.cmd_run(entry))
+    asyncio.run(sr.cmd_run(entry))
+    assert len(sent) == 1 and "rows 1, 2" in sent[0]
+
+
+def test_staggered_second_expected_market_row_still_alerts(monkeypatch, sent, clock):
+    """Two German rows reaching their own two-in-a-row streak in DIFFERENT
+    runs, but simultaneously blocked once both have: the first one's streak
+    alert is suppressed alone, but by the time the second reaches it, both
+    are down together, so that one must still alert - a staggered outage is
+    not the one-row-a-day baseline just because no single run looks like it."""
+    monkeypatch.setattr(sr, "BLOCKED_RETRY_WAIT_S", 0)
+    # Row 2 succeeds on the first call below; without this it would be marked
+    # "already done this hour" and skipped on every later call, so changing
+    # its text to BLOCKED afterwards would never actually be reprocessed.
+    monkeypatch.setattr(sr, "taken_since", lambda *a, **k: set())
+    texts = {"https://a.de/1": BLOCKED, "https://b.de/2": "#1 Some Book"}
+    drive, entry, _ = _setup_run(monkeypatch, _rows(*texts), texts)
+    asyncio.run(sr.cmd_run(entry))  # row 1: 1st block, row 2: fine
+    asyncio.run(sr.cmd_run(entry))  # row 1: 2nd in a row - suppressed alone
+    assert sent == []
+    texts["https://b.de/2"] = BLOCKED
+    asyncio.run(sr.cmd_run(entry))  # row 2: 1st block (row 1 still blocked, not re-alerting)
+    assert sent == []
+    asyncio.run(sr.cmd_run(entry))  # row 2: 2nd in a row, WITH row 1 also still blocked
+    assert len(sent) == 1 and "row 2" in sent[0]
+
+
+def test_expected_market_row_error_that_is_not_a_block_still_alerts(monkeypatch, sent, clock):
+    """A German row failing for a reason other than Amazon's block page (here,
+    a nav timeout) is not the documented pattern, even though the market
+    matches: suppression must require an actual block, not just a locale."""
+    monkeypatch.setattr(sr, "BLOCKED_RETRY_WAIT_S", 0)
+    texts = {"https://a.de/1": "RAISE"}
+    drive, entry, _ = _setup_run(monkeypatch, _rows(*texts), texts)
+    asyncio.run(sr.cmd_run(entry))
+    asyncio.run(sr.cmd_run(entry))
+    assert len(sent) == 1 and "row 1" in sent[0]
+
+
 def test_streak_is_keyed_by_url_and_survives_row_reorder(monkeypatch, sent, clock):
     texts = {"https://a/1": "#1 Some Book", "https://a/2": "RAISE"}
     drive, entry, _ = _setup_run(monkeypatch, _rows("https://a/1", "https://a/2"), texts)
@@ -296,10 +377,10 @@ def test_digest_still_failing_not_repeated_for_never_read_rows(slack):
 
 
 def test_digest_no_screenshot_warning_waits_48_hours(slack):
-    drive, sheets, _, _ = make_world()
+    drive, sheets, _, markers = make_world()
     start = (NOW.astimezone(IST) - timedelta(hours=47)).strftime("%Y-%m-%d %H:%M")
-    sr.post_daily_digest(drive, sheets, FOLDER, [make_job(start=start)], [9, 19], NOW)
-    assert "NO screenshots" not in slack[0]
+    _, line, _, _ = book_line(drive, sheets, markers, make_job(start=start))
+    assert "NO screenshots" not in line
 
 
 def test_digest_no_screenshot_warning_after_48_hours(slack):
