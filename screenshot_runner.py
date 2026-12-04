@@ -1400,18 +1400,17 @@ HOST_LOCALES = {"ca": "en-CA", "co.uk": "en-GB", "com.au": "en-AU", "in": "en-IN
 ACCEPT_LANGUAGE = {"Accept-Language": "en-US,en;q=0.9"}
 
 # Markets with documented, accepted residual blocking even with the matching
-# locale header (the owner doesn't need to see every one of these as urgent):
-# see docs/research/2026-12-03-german-block-rate-check.md (private notes
-# repo, not in this slack text so a reader of the alert or this public code
-# isn't sent to a path they cannot follow). A streak alert gets a note
-# instead of a bare warning only when it is exactly one row, that row is
-# still blocked (not some other error - a Drive/selector/upload bug on this
-# market is not the documented pattern), and its market is in this set. Two
-# or more rows together, or any row outside this set, keep the plain
-# wording: a wider outage on an "expected" market is not the baseline either.
+# locale header (owner decision: no Slack ping when no action would follow
+# from it): see docs/research/2026-12-03-german-block-rate-check.md (private
+# notes repo). A streak alert is suppressed - never sent, logged instead -
+# only when it is exactly one row, that row is still blocked (not some other
+# error: a Drive/selector/upload bug on this market is not the documented
+# pattern), and its market is in this set. Two or more rows together, or any
+# row outside this set, still alert: a wider outage on an "expected" market
+# is not the baseline either, and still costs proof worth acting on. The
+# daily digest keeps reporting every blocked row regardless, suppressed or
+# not - this only controls the real-time ping.
 EXPECTED_BLOCK_LOCALES = {"en-DE"}
-EXPECTED_BLOCK_NOTE = (" This market has documented, accepted residual blocking even with PR #13's "
-                       "locale fix; no action needed unless this becomes frequent.")
 
 
 def locale_for_host(host):
@@ -1830,12 +1829,22 @@ async def cmd_run(matrix_entry):
         first = next((e for e in errors if e.startswith(f"row {alert_rows[0]}:")), errors[0] if errors else "")
         word = "row" if len(alert_rows) == 1 else "rows"
         row_locale = {i: _row_locale(row["url"]) for i, row in enumerate(rows, start=start + 1)}
+        # blocked_final, not alert_rows, is the count of expected-market rows
+        # actually down this run: two rows can reach the two-in-a-row streak
+        # in different runs (one already quiet, one just arriving) and still
+        # be simultaneously blocked - alert_rows alone would miss that.
+        expected_blocked_this_run = [i for i in blocked_final if row_locale.get(i) in EXPECTED_BLOCK_LOCALES]
         quiet_row = (len(alert_rows) == 1 and alert_rows[0] in blocked_final
-                    and row_locale.get(alert_rows[0]) in EXPECTED_BLOCK_LOCALES)
-        note = EXPECTED_BLOCK_NOTE if quiet_row else ""
-        if notify_slack(f":warning: Screenshots for {title}: {word} {_row_list(alert_rows)} failed twice in a row "
+                    and row_locale.get(alert_rows[0]) in EXPECTED_BLOCK_LOCALES
+                    and len(expected_blocked_this_run) == 1)
+        if quiet_row:
+            # No Slack ping: no action would follow. The daily digest still
+            # reports it; nothing here skips writing this run's own result.
+            print(f"  streak alert for row {alert_rows[0]} suppressed: known accepted residual "
+                  f"blocking for this market", flush=True)
+        elif notify_slack(f":warning: Screenshots for {title}: {word} {_row_list(alert_rows)} failed twice in a row "
                         f"(first error: {first[:200]}). Later runs keep retrying; the daily digest lists rows "
-                        f"still failing.{note}"):
+                        f"still failing."):
             # A separate marker (not the result file) records the alert, so a
             # result file that fails to write cannot make later runs alert again.
             try:
