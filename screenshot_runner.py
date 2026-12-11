@@ -1155,16 +1155,21 @@ def missed_runs(job, run_hours, now_in_tz):
     """Scheduled runs of this window that came and went before now (the
     current hour is not counted: it is being dispatched). Stops counting at
     LATE_ENTRY_MISSED_RUNS."""
-    t = job["start"].astimezone(timezone.utc).replace(minute=0, second=0, microsecond=0)
-    if t < job["start"].astimezone(timezone.utc):
+    # Rounded to the job's own LOCAL hour, not a UTC one - a fixed offset
+    # like Asia/Kolkata's +5:30 would otherwise round up at :30 past the
+    # local hour instead of :00, wrongly counting (or missing) a run-hour
+    # that hadn't (or had) actually passed yet. Same rounding expected_runs
+    # already uses.
+    t = local_hour_start(job["start"].astimezone(job["tz"]))
+    if t < job["start"]:
         t += timedelta(hours=1)
-    end = local_hour_start(now_in_tz).astimezone(timezone.utc)
-    stop = job["stop"].astimezone(timezone.utc)
+    end = local_hour_start(now_in_tz)
+    stop = job["stop"]
     count = 0
     for _ in range(LATE_ENTRY_SCAN_HOURS):
         if t >= end or t > stop:
             break
-        if t.astimezone(job["tz"]).hour in run_hours:
+        if t.hour in run_hours:
             count += 1
             if count >= LATE_ENTRY_MISSED_RUNS:
                 break

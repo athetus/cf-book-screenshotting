@@ -1,6 +1,7 @@
 """Late-entry alert: a book row added after its start time has passed."""
 
 from datetime import datetime, timedelta, timezone
+from zoneinfo import ZoneInfo
 
 import pytest
 
@@ -8,6 +9,7 @@ import screenshot_runner as sr
 from fakes import FakeDrive
 
 UTC = timezone.utc
+IST = ZoneInfo("Asia/Kolkata")
 SHEET = "SHEET_L"
 NOW = datetime(2026, 12, 1, 12, 30, tzinfo=UTC)  # 12:30 UTC
 ALL_HOURS = set(range(24))
@@ -114,6 +116,18 @@ def test_failed_slack_post_leaves_no_marker_so_next_dispatch_retries(world, monk
     monkeypatch.setattr(sr, "notify_slack", lambda text: False)
     check(world, make_job(hours_ago=6))
     assert marker_names(world[0]) == []
+
+
+def test_missed_runs_rounds_to_the_jobs_local_hour_not_utc():
+    """Asia/Kolkata is UTC+5:30, so rounding "start" up to the next whole
+    UTC hour lands at :30 past the local hour, not :00 - that would count a
+    run-hour that hasn't actually happened yet. The rounding must use the
+    job's own local hour boundary, the same way expected_runs already does,
+    not a UTC one."""
+    job = {"row": 2, "sheet_id": SHEET, "start": datetime(2026, 12, 1, 11, 30, tzinfo=IST),
+           "stop": datetime(2026, 12, 6, 11, 30, tzinfo=IST), "tz": IST, "tz_str": "Asia/Kolkata"}
+    now = datetime(2026, 12, 1, 13, 10, tzinfo=IST)  # only the 12:00 IST run-hour has passed
+    assert sr.missed_runs(job, ALL_HOURS, now) == 1
 
 
 def test_dispatch_calls_the_check(monkeypatch, tmp_path):
