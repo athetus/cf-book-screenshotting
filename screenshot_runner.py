@@ -1136,6 +1136,92 @@ def post_still_not_found(drive_service, sheets_service, drive_folder_id, jobs, n
     return sent
 
 
+def late_entry_marker_name(sheet_id, start):
+    """Marker written the first time a book window is dispatched at all."""
+    return f"lateentry_{sheet_id}_{window_start_key(start)}"
+
+
+# A book row added after its start time loses the hourly proof of the hours
+# already gone, and nobody would notice. One missed run is routine (the row
+# was added mid-hour, or one trigger was late), so the alert needs at least
+# two scheduled runs to have been lost. Counting run-hours, not clock hours,
+# keeps a sheet with sparse run_hours (e.g. 09 and 19) from false-alarming
+# when nothing was ever due in between.
+LATE_ENTRY_MISSED_RUNS = 2
+LATE_ENTRY_SCAN_HOURS = 24 * 14  # enough to reach the threshold; bounds the loop
+
+
+def missed_runs(job, run_hours, now_in_tz):
+    """Scheduled runs of this window that came and went before now (the
+    current hour is not counted: it is being dispatched). Stops counting at
+    LATE_ENTRY_MISSED_RUNS."""
+    # Rounded to the job's own LOCAL hour, not a UTC one - a fixed offset
+    # like Asia/Kolkata's +5:30 would otherwise round up at :30 past the
+    # local hour instead of :00, wrongly counting (or missing) a run-hour
+    # that hadn't (or had) actually passed yet. Same rounding expected_runs
+    # already uses.
+    t = local_hour_start(job["start"].astimezone(job["tz"]))
+    if t < job["start"]:
+        t += timedelta(hours=1)
+    end = local_hour_start(now_in_tz)
+    stop = job["stop"]
+    count = 0
+    for _ in range(LATE_ENTRY_SCAN_HOURS):
+        if t >= end or t > stop:
+            break
+        if t.hour in run_hours:
+            count += 1
+            if count >= LATE_ENTRY_MISSED_RUNS:
+                break
+        t += timedelta(hours=1)
+    return count
+
+
+def check_late_entry(drive_service, markers_id, folder_id, job, title, now_in_tz, run_hours):
+    """On a book window's first dispatch, warn once in Slack if its start
+    time was already well past (see LATE_ENTRY_MISSED_RUNS), so a row added
+    late is noticed instead of silently losing hours of proof. A marker per
+    window (sheet + start) is written either way, so later dispatches skip
+    the check; a sheet reused for a later promo has a new start and is
+    checked afresh. Never raises: it must not block dispatch. Like the digest
+    checks it fails toward noise: if the marker cannot be read the check
+    still runs, and a failed Slack post leaves no marker so the next
+    dispatch tries again. Edge: if an earlier marker write failed, a window
+    that was already running would look new, so it counts as late only when
+    no result or screenshot exists since its start."""
+    sheet_id = job["sheet_id"]
+    try:
+        marker = late_entry_marker_name(sheet_id, job["start"])
+        try:
+            if find_file_by_name(drive_service, markers_id, marker):
+                return
+        except Exception as e:
+            print(f"::warning::late-entry check: sheet {sheet_id[:8]} marker could not be read "
+                  f"({public_text(e)})", flush=True)
+        if missed_runs(job, run_hours, now_in_tz) >= LATE_ENTRY_MISSED_RUNS:
+            start_utc = job["start"].astimezone(timezone.utc)
+            try:
+                running = bool(results_since(drive_service, markers_id, sheet_id, start_utc)
+                               or (folder_id and files_since(drive_service, folder_id, start_utc)))
+            except Exception:
+                running = False
+            if not running:
+                hours = int((now_in_tz - job["start"]).total_seconds() // 3600)
+                if not notify_slack(
+                        f":warning: {title}: added {hours} h after its start time, so the hourly proof of "
+                        f"those hours cannot be recovered. Check the start time in the control sheet "
+                        f"if it is wrong."):
+                    return  # no marker, so the next dispatch tries again
+        try:
+            write_marker(drive_service, markers_id, marker, now_in_tz.isoformat())
+        except Exception as e:
+            print(f"::warning::late-entry marker for sheet {sheet_id[:8]} not written "
+                  f"({public_text(e)}); it may be checked again", flush=True)
+    except Exception as e:
+        print(f"::warning::late-entry check: sheet {sheet_id[:8]} could not be checked "
+              f"({public_text(e)})", flush=True)
+
+
 def cmd_dispatch():
     output_path = os.environ.get("GITHUB_OUTPUT")
     active = []
@@ -1225,6 +1311,8 @@ def cmd_dispatch():
                 problems.append(f"sheet {tag}: cannot create Drive folder")
                 titles[tag] = title
                 continue
+            check_late_entry(drive_service, markers_id, subfolder_id, job, title,
+                             datetime.now(job["tz"]), run_hours)
             if n_rows == 0:
                 problems.append(f"sheet {tag}: no rows with both URL and keyword")
                 titles[tag] = title
